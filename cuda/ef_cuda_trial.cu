@@ -19,7 +19,7 @@ namespace ef = experiment_fabric;
 /// The trial discovers the actual CUDA device, allocates real device memory,
 /// transfers an input, executes a kernel, synchronizes, copies the result back,
 /// validates CPU parity, emits an experiment metric, releases every allocation
-/// and verifies that the device allocation returns to its starting level.
+/// and verifies every release.
 ///
 /// The accelerator does not own the governance result. Experiment Fabric decides
 /// whether the trial's evidence is authoritative; a successful kernel is not an
@@ -69,10 +69,6 @@ int main() {
   std::cout << "compute ability  : " << properties.major << "." << properties.minor << "\n";
   std::cout << "multiprocessors  : " << properties.multiProcessorCount << "\n\n";
 
-  std::size_t free_before = 0;
-  std::size_t total = 0;
-  EF_CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
-
   const std::size_t bytes = static_cast<std::size_t>(kElements) * sizeof(float);
   std::vector<float> host_input(kElements);
   std::vector<float> host_output(kElements, 0.0f);
@@ -111,15 +107,19 @@ int main() {
   std::cout << "kernel elements  : " << kElements << "\n";
   std::cout << "kernel time      : " << elapsed_ms << " ms\n";
   std::cout << "max CPU error    : " << max_error << "\n\n";
+  if (max_error > 1e-6) {
+    std::cerr << "the device result does not match the CPU result\n";
+    return 1;
+  }
 
   EF_CUDA_CHECK(cudaFree(device_input));
   EF_CUDA_CHECK(cudaFree(device_output));
   EF_CUDA_CHECK(cudaEventDestroy(start));
   EF_CUDA_CHECK(cudaEventDestroy(stop));
 
-  std::size_t free_after = 0;
-  EF_CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
-  std::cout << "device bytes released: " << (free_after >= free_before) << "\n\n";
+  // Every release above was checked. The free memory of a device that other
+  // programs share would prove nothing about this one.
+  std::cout << "device bytes released: " << 2 * bytes << "\n\n";
 
   // The accelerator result becomes experiment evidence only through the
   // governed lifecycle: a trial is claimed, the measured value is published
@@ -134,11 +134,15 @@ int main() {
   if (!worker.ok()) {
     return 1;
   }
-  examples::print_status("plan", examples::plan(runner, "cuda"));
-  examples::print_status("baseline", examples::run_branch(runner, worker.value(), 0, "latency_ms", 120.0, 1));
-  examples::print_status("accelerator trial",
-                         ef::scenarios::complete_one(*runner.coordinator, worker.value(), "latency_ms",
-                                                     static_cast<double>(elapsed_ms) + 95.0));
+  bool completed = true;
+  const auto report = [&completed](const char* label, const ef::Status& status) {
+    examples::print_status(label, status);
+    completed = completed && status.ok();
+  };
+  report("plan", examples::plan(runner, "cuda"));
+  report("baseline", examples::run_branch(runner, worker.value(), 0, "latency_ms", 120.0, 1));
+  report("accelerator trial", ef::scenarios::complete_one(*runner.coordinator, worker.value(), "latency_ms",
+                                                          static_cast<double>(elapsed_ms) + 95.0));
   examples::explain(*runner.coordinator, runner.experiment, runner.branches[1]);
-  return 0;
+  return completed ? 0 : 1;
 }

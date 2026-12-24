@@ -19,8 +19,13 @@ set(EF_TEST_SOURCES
   test_property.cpp
   test_concurrency.cpp
   test_adversarial.cpp
-  test_multiprocess.cpp
+  test_contract.cpp
+  test_server_contract.cpp
 )
+if(EXPERIMENT_FABRIC_BUILD_TOOLS)
+  # These drive the real coordinator, worker and inspection executables.
+  list(APPEND EF_TEST_SOURCES test_multiprocess.cpp test_process_contract.cpp)
+endif()
 
 add_executable(ef_tests ${EF_TEST_SOURCES})
 target_link_libraries(ef_tests PRIVATE experiment_fabric ef_scenarios)
@@ -30,12 +35,14 @@ target_include_directories(ef_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 # Executable locations are passed as compile definitions so that the
 # multi-process proof drives the real installed binaries rather than an
 # in-process approximation.
-target_compile_definitions(ef_tests PRIVATE
-  EF_COORDINATOR_EXE="$<TARGET_FILE:ef_coordinator>"
-  EF_WORKER_EXE="$<TARGET_FILE:ef_worker>"
-  EF_CTL_EXE="$<TARGET_FILE:ef_ctl>"
-)
-add_dependencies(ef_tests ef_coordinator ef_worker ef_ctl)
+if(EXPERIMENT_FABRIC_BUILD_TOOLS)
+  target_compile_definitions(ef_tests PRIVATE
+    EF_COORDINATOR_EXE="$<TARGET_FILE:ef_coordinator>"
+    EF_WORKER_EXE="$<TARGET_FILE:ef_worker>"
+    EF_CTL_EXE="$<TARGET_FILE:ef_ctl>"
+  )
+  add_dependencies(ef_tests ef_coordinator ef_worker ef_ctl)
+endif()
 
 # Tests run plainly: no timeout control of any kind is applied, because a
 # hanging test is a defect to diagnose rather than something to abandon.

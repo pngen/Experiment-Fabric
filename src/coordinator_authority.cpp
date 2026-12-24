@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <set>
 #include <utility>
@@ -32,7 +33,10 @@ AuthorityVerdict reject(ErrorCode code, std::string detail) {
 }
 
 bool same_metric_value(const MetricValue& lhs, const MetricValue& rhs) {
-  return lhs.kind == rhs.kind && lhs.real == rhs.real && lhs.integer == rhs.integer &&
+  // Bit equality: a re-delivered NaN is the same evidence.
+  return lhs.kind == rhs.kind &&
+         std::bit_cast<std::uint64_t>(lhs.real) == std::bit_cast<std::uint64_t>(rhs.real) &&
+         lhs.integer == rhs.integer &&
          lhs.boolean == rhs.boolean && lhs.category == rhs.category;
 }
 
@@ -52,12 +56,24 @@ bool same_artifact(const ArtifactRecord& lhs, const ArtifactRecord& rhs) {
          lhs.provenance == rhs.provenance;
 }
 
+/// Bounds of the durable encoding for texts a producer supplies.
+constexpr std::size_t kMaxObservationDetail = 512;
+constexpr std::size_t kMaxCategoryText = 128;
+
 std::string describe_epoch(CoordinatorEpoch expected, CoordinatorEpoch actual) {
   std::string detail = "stale coordinator epoch: envelope=";
   detail.append(actual.to_string());
   detail.append(" current=");
   detail.append(expected.to_string());
   return detail;
+}
+
+/// The bound is per attempt: what an abandoned attempt left behind does not count
+/// against the attempt that follows.
+std::size_t count_attempt_artifacts(const ExperimentRecord& record, TrialAttemptId attempt) {
+  return static_cast<std::size_t>(
+      std::count_if(record.artifacts.begin(), record.artifacts.end(),
+                    [attempt](const ArtifactRecord& artifact) { return artifact.attempt == attempt; }));
 }
 
 /// Builds the envelope presented by an observation or artifact publication.
@@ -248,6 +264,7 @@ Result<RegisterWorkerReply> Coordinator::register_worker(const RegisterWorkerReq
   RegisterWorkerReply reply;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     if (!impl.admitting_work) {
       reply.status = make_error(ErrorCode::SHUTTING_DOWN, ErrorStage::SHUTDOWN, "coordinator is shutting down");
       return reply;
@@ -278,64 +295,8 @@ Result<RegisterWorkerReply> Coordinator::register_worker(const RegisterWorkerReq
       reply.status = Status::success();
       return reply;
     }
-    // A different boot identity for the same logical worker means the previous
-    // process incarnation is gone. Its live authority is revoked and its
-    // unfinished assignments are transitioned conservatively before the new
-    // incarnation is accepted, so old traffic can never be accepted afterwards.
-    const std::uint64_t sequence = impl.next_sequence();
-    for (auto& entry : impl.live_workers) {
-      LiveWorker& live = entry.second;
-      if (live.worker != request.worker || live.boot == request.boot || live.revoked) {
-        continue;
-      }
-      live.revoked = true;
-      live.revocation_kind = FailureKind::PRODUCER_LOSS;
-      for (WorkerIncarnation& incarnation : impl.state.workers) {
-        if (incarnation.worker == live.worker && incarnation.boot == live.boot && !incarnation.revoked) {
-          incarnation.revoked = true;
-          incarnation.revocation_kind = FailureKind::PRODUCER_LOSS;
-          incarnation.revoked_sequence = sequence;
-        }
-      }
-      for (auto& experiment_entry : impl.state.experiments) {
-        ExperimentRecord& record = experiment_entry.second;
-        bool touched = false;
-        for (auto& attempt_entry : record.attempts) {
-          AttemptRecord& attempt = attempt_entry.second;
-          if (attempt.worker != live.worker || attempt.boot != live.boot || is_attempt_terminal(attempt.state)) {
-            continue;
-          }
-          attempt.state = AttemptState::ABANDONED;
-          attempt.failure_kind = FailureKind::PRODUCER_LOSS;
-          attempt.failure_detail = "worker process incarnation replaced by a fresh boot identity";
-          attempt.updated_sequence = sequence;
-          touched = true;
-          const auto trial_iterator = record.trials.find(attempt.trial);
-          if (trial_iterator == record.trials.end()) {
-            continue;
-          }
-          TrialRecord& trial = trial_iterator->second;
-          if (is_terminal(trial.state) || trial.authoritative_attempt != attempt.id) {
-            continue;
-          }
-          const bool retryable = record.definition.retry_policy != RetryPolicy::NO_RETRY &&
-                                 trial.attempt_count < record.definition.max_attempts_per_trial;
-          if (retryable) {
-            trial.state = TrialState::READY;
-            trial.authoritative_attempt = TrialAttemptId{};
-            trial.next_attempt_number = TrialAttemptNumber::from_value(trial.attempt_count + 1);
-          } else {
-            trial.state = TrialState::FAILED;
-          }
-          trial.failure_kind = FailureKind::PRODUCER_LOSS;
-          trial.failure_detail = "producer lost; assignment transitioned conservatively";
-          trial.updated_sequence = sequence;
-        }
-        if (touched) {
-          impl.log(record, "worker-incarnation-replaced worker=" + live.worker.to_string());
-        }
-      }
-    }
+    // Everything that can refuse the registration is checked before the live
+    // incarnation is touched: a replayed registration must not displace it.
     for (const WorkerIncarnation& incarnation : impl.state.workers) {
       if (incarnation.worker != request.worker || incarnation.boot != request.boot) {
         continue;
@@ -353,9 +314,31 @@ Result<RegisterWorkerReply> Coordinator::register_worker(const RegisterWorkerReq
         return reply;
       }
     }
-    if (impl.state.workers.size() >= impl.limits.max_registered_workers) {
+    // The bound counts running incarnations. Every process start mints a new boot
+    // identity, so counting past ones would end registration for good.
+    const auto live_count = std::count_if(impl.live_workers.begin(), impl.live_workers.end(), [&](const auto& entry) {
+      return !entry.second.revoked && entry.second.worker != request.worker;
+    });
+    if (static_cast<std::size_t>(live_count) >= impl.limits.max_registered_workers) {
       reply.status = limits_error("too many registered worker incarnations");
       return reply;
+    }
+
+    // A different boot identity for the same logical worker means the previous
+    // process incarnation is gone. Its live authority is revoked and its
+    // unfinished assignments are transitioned conservatively before the new
+    // incarnation is accepted, so old traffic can never be accepted afterwards.
+    const std::uint64_t sequence = impl.next_sequence();
+    for (auto& entry : impl.live_workers) {
+      LiveWorker& previous = entry.second;
+      if (previous.worker != request.worker || previous.revoked) {
+        continue;
+      }
+      previous.revoked = true;
+      previous.revocation_kind = FailureKind::PRODUCER_LOSS;
+      impl.abandon_incarnation(previous.worker, previous.boot, FailureKind::PRODUCER_LOSS,
+                               "worker process incarnation replaced by a fresh boot identity",
+                               "worker-incarnation-replaced worker=" + previous.worker.to_string(), sequence);
     }
 
     LiveWorker live;
@@ -378,7 +361,7 @@ Result<RegisterWorkerReply> Coordinator::register_worker(const RegisterWorkerReq
     incarnation.registered_sequence = live.registered_sequence;
     impl.state.workers.push_back(incarnation);
 
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       reply.status = persisted;
       return reply;
@@ -397,59 +380,21 @@ Status Coordinator::revoke_worker(WorkerId worker, WorkerBootId boot, FailureKin
   Impl& impl = *impl_;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     LiveWorker* live = impl.find_live_worker(worker, boot);
     if (live == nullptr) {
       return authority_error(ErrorCode::STALE_WORKER, "worker incarnation is not registered");
     }
+    if (!is_defined(kind) || kind == FailureKind::NONE) {
+      return make_error(ErrorCode::INVALID_ARGUMENT, ErrorStage::LIFECYCLE,
+                        "a revocation must name a defined, non-NONE failure kind");
+    }
     live->revoked = true;
     live->revocation_kind = kind;
-    const std::uint64_t sequence = impl.next_sequence();
-    for (auto& entry : impl.state.experiments) {
-      ExperimentRecord& record = entry.second;
-      bool touched = false;
-      for (auto& attempt_entry : record.attempts) {
-        AttemptRecord& attempt = attempt_entry.second;
-        if (attempt.worker != worker || attempt.boot != boot || is_attempt_terminal(attempt.state)) {
-          continue;
-        }
-        attempt.state = AttemptState::ABANDONED;
-        attempt.failure_kind = kind;
-        attempt.failure_detail = reason;
-        attempt.updated_sequence = sequence;
-        touched = true;
-        const auto trial_iterator = record.trials.find(attempt.trial);
-        if (trial_iterator == record.trials.end()) {
-          continue;
-        }
-        TrialRecord& trial = trial_iterator->second;
-        if (is_terminal(trial.state) || trial.authoritative_attempt != attempt.id) {
-          continue;
-        }
-        const bool retryable = record.definition.retry_policy != RetryPolicy::NO_RETRY &&
-                               trial.attempt_count < record.definition.max_attempts_per_trial;
-        if (retryable) {
-          trial.state = TrialState::READY;
-          trial.authoritative_attempt = TrialAttemptId{};
-          trial.next_attempt_number = TrialAttemptNumber::from_value(trial.attempt_count + 1);
-        } else {
-          trial.state = TrialState::FAILED;
-        }
-        trial.failure_kind = kind;
-        trial.failure_detail = reason;
-        trial.updated_sequence = sequence;
-      }
-      if (touched) {
-        impl.log(record, "worker-revoked worker=" + worker.to_string() + " reason=" + reason);
-      }
-    }
-    for (WorkerIncarnation& incarnation : impl.state.workers) {
-      if (incarnation.worker == worker && incarnation.boot == boot && !incarnation.revoked) {
-        incarnation.revoked = true;
-        incarnation.revocation_kind = kind;
-        incarnation.revoked_sequence = sequence;
-      }
-    }
-    const Status persisted = impl.persist_locked();
+    impl.abandon_incarnation(worker, boot, kind, reason,
+                             "worker-revoked worker=" + worker.to_string() + " reason=" + reason,
+                             impl.next_sequence());
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       return persisted;
     }
@@ -480,6 +425,7 @@ Result<ClaimTrialReply> Coordinator::claim_trials(const ClaimTrialRequest& reque
   ClaimTrialReply reply;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     if (!impl.admitting_work) {
       reply.status = make_error(ErrorCode::SHUTTING_DOWN, ErrorStage::SHUTDOWN, "coordinator is shutting down");
       return reply;
@@ -503,10 +449,19 @@ Result<ClaimTrialReply> Coordinator::claim_trials(const ClaimTrialRequest& reque
     // worker loss and coordinator recovery without any bookkeeping to drift.
     std::uint32_t active = 0;
     for (const auto& experiment_entry : impl.state.experiments) {
-      for (const auto& attempt_entry : experiment_entry.second.attempts) {
+      const ExperimentRecord& held = experiment_entry.second;
+      if (!is_experiment_mutable(held.state)) {
+        // A closed experiment refuses every report about an attempt, so the
+        // worker could never give this one back.
+        continue;
+      }
+      for (const auto& attempt_entry : held.attempts) {
         const AttemptRecord& tracked = attempt_entry.second;
-        if (tracked.worker == request.worker && tracked.boot == request.boot &&
-            !is_attempt_terminal(tracked.state)) {
+        if (tracked.worker != request.worker || tracked.boot != request.boot || is_attempt_terminal(tracked.state)) {
+          continue;
+        }
+        const BranchDefinition* tracked_branch = impl.find_branch(held, tracked.branch);
+        if (tracked_branch != nullptr && is_branch_eligible(tracked_branch->state)) {
           ++active;
         }
       }
@@ -622,8 +577,10 @@ Result<ClaimTrialReply> Coordinator::claim_trials(const ClaimTrialRequest& reque
       }
     }
     if (!reply.assignments.empty()) {
-      const Status persisted = impl.persist_locked();
+      const Status persisted = mutation.commit();
       if (!persisted.ok()) {
+        // Nothing was issued: the assignments were taken back.
+        reply.assignments.clear();
         reply.status = persisted;
         return reply;
       }
@@ -640,6 +597,7 @@ Result<ClaimTrialReply> Coordinator::claim_trials(const ClaimTrialRequest& reque
 Status Coordinator::publish_observation(const PublishObservationRequest& request) {
   Impl& impl = *impl_;
   std::unique_lock<std::shared_mutex> lock(impl.mutex);
+  Impl::Mutation mutation(impl);
 
   const ExperimentRecord* probe = impl.find_experiment(request.observation.experiment);
   if (probe == nullptr) {
@@ -651,6 +609,13 @@ Status Coordinator::publish_observation(const PublishObservationRequest& request
   if (!check.verdict.accepted) {
     ExperimentRecord* record = impl.find_experiment(request.observation.experiment);
     if (record != nullptr) {
+      const auto& recorded = impl.observation_index[record->definition.id];
+      const auto known = recorded.find(request.observation.id);
+      if (check.committed_duplicate && known != recorded.end() &&
+          same_observation(record->observations[known->second], request.observation)) {
+        // The committed attempt delivers its own recorded evidence once more.
+        return Status::success();
+      }
       if (record->rejected_evidence.size() < 65536) {
         RejectedEvidence evidence;
         evidence.kind = "observation";
@@ -659,9 +624,30 @@ Status Coordinator::publish_observation(const PublishObservationRequest& request
         evidence.detail = check.verdict.detail;
         record->rejected_evidence.push_back(std::move(evidence));
       }
-      if (record->definition.late_evidence_policy == LateEvidencePolicy::RETAIN_HISTORICAL &&
+      // Only evidence that names recorded history can be retained: an unknown
+      // reference or a second record under one identity would make the durable
+      // state unreadable.
+      const auto named_trial = record->trials.find(request.observation.trial);
+      // Late means the attempt can no longer complete the trial. What is refused
+      // for a live attempt must not become part of that attempt's evidence.
+      const bool late = named_trial != record->trials.end() &&
+                        (is_terminal(named_trial->second.state) || !is_experiment_mutable(record->state) ||
+                         named_trial->second.authoritative_attempt != request.observation.attempt);
+      const bool retainable =
+          late && request.observation.id.valid() &&
+          request.observation.id.value() <= impl.state.id_watermark_observation && known == recorded.end() &&
+          record->attempts.count(request.observation.attempt) != 0 &&
+          impl.find_metric(*record, request.observation.metric) != nullptr &&
+          request.observation.producer.valid() && request.observation.generation.valid() &&
+          request.observation.generation.value() <= record->definition.generation.value() &&
+          is_defined(request.observation.value.kind) &&
+          request.observation.value.category.size() <= kMaxCategoryText;
+      if (record->definition.late_evidence_policy == LateEvidencePolicy::RETAIN_HISTORICAL && retainable &&
           record->observations.size() < impl.limits.max_observations_per_experiment) {
         Observation historical = request.observation;
+        historical.worker = request.worker;
+        historical.boot = request.boot;
+        historical.epoch = request.epoch;
         historical.validity = ObservationValidity::INVALID;
         historical.detail = "rejected as non-authoritative: " + check.verdict.detail;
         historical.sequence = impl.next_sequence();
@@ -669,7 +655,7 @@ Status Coordinator::publish_observation(const PublishObservationRequest& request
         record->observations.push_back(std::move(historical));
         impl.observation_index[record->definition.id][id] = record->observations.size() - 1;
       }
-      const Status persisted = impl.persist_locked();
+      const Status persisted = mutation.commit();
       if (!persisted.ok()) {
         return persisted;
       }
@@ -701,6 +687,17 @@ Status Coordinator::publish_observation(const PublishObservationRequest& request
       static_cast<std::size_t>(impl.limits.max_observations_per_trial) *
           std::max<std::size_t>(1, record.trials.size())) {
     return limits_error("observation budget for this experiment is exhausted");
+  }
+  if (static_cast<std::size_t>(std::count_if(
+          record.observations.begin(), record.observations.end(),
+          [&trial](const Observation& other) { return other.trial == trial.id; })) >=
+      impl.limits.max_observations_per_trial) {
+    return limits_error("observation budget for this trial is exhausted");
+  }
+  if (!is_defined(request.observation.validity) || !is_defined(request.observation.value.kind) ||
+      request.observation.detail.size() > kMaxObservationDetail ||
+      request.observation.value.category.size() > kMaxCategoryText) {
+    return observation_error("observation carries an undefined value or a text beyond its bound");
   }
 
   Observation observation = request.observation;
@@ -746,6 +743,15 @@ Status Coordinator::publish_observation(const PublishObservationRequest& request
     }
   }
 
+  if (!observation.id.valid() || observation.id.value() > impl.state.id_watermark_observation) {
+    return make_error(ErrorCode::UNAUTHORIZED, ErrorStage::IDENTITY,
+                      "observation identity was never reserved by the coordinator");
+  }
+
+  // The record names the incarnation that was validated, not a claimed one.
+  observation.worker = request.worker;
+  observation.boot = request.boot;
+  observation.epoch = request.epoch;
   observation.sequence = impl.next_sequence();
   const ObservationId id = observation.id;
   record.observations.push_back(std::move(observation));
@@ -760,11 +766,20 @@ Status Coordinator::publish_observation(const PublishObservationRequest& request
     check.attempt->state = AttemptState::RUNNING;
     check.attempt->updated_sequence = impl.next_sequence();
   }
-  const Status persisted = impl.persist_locked();
-  if (!persisted.ok()) {
-    record.observations.pop_back();
-    impl.observation_index[record.definition.id].erase(id);
-    return persisted;
+  return mutation.commit();
+}
+
+Status Coordinator::Impl::check_artifact(const ArtifactRecord& artifact) const {
+  if (!artifact.id.valid() || artifact.id.value() > state.id_watermark_artifact) {
+    return make_error(ErrorCode::UNAUTHORIZED, ErrorStage::IDENTITY,
+                      "artifact identity was never reserved by the coordinator");
+  }
+  if (artifact.locator.empty() || artifact.locator.size() > limits.max_locator_length) {
+    return make_error(ErrorCode::INVALID_ARGUMENT, ErrorStage::OBSERVATION, "artifact locator is empty or too long");
+  }
+  if (artifact.provenance.size() > limits.max_provenance_length || artifact.category.size() > kMaxCategoryText) {
+    return make_error(ErrorCode::INVALID_ARGUMENT, ErrorStage::OBSERVATION,
+                      "artifact provenance or category text is too long");
   }
   return Status::success();
 }
@@ -772,6 +787,7 @@ Status Coordinator::publish_observation(const PublishObservationRequest& request
 Status Coordinator::publish_artifact(const PublishArtifactRequest& request) {
   Impl& impl = *impl_;
   std::unique_lock<std::shared_mutex> lock(impl.mutex);
+  Impl::Mutation mutation(impl);
 
   const ExperimentRecord* probe = impl.find_experiment(request.artifact.experiment);
   if (probe == nullptr) {
@@ -814,7 +830,7 @@ Status Coordinator::publish_artifact(const PublishArtifactRequest& request) {
         evidence.detail = check.verdict.detail;
         record->rejected_evidence.push_back(std::move(evidence));
       }
-      const Status persisted = impl.persist_locked();
+      const Status persisted = mutation.commit();
       if (!persisted.ok()) {
         return persisted;
       }
@@ -827,17 +843,12 @@ Status Coordinator::publish_artifact(const PublishArtifactRequest& request) {
   if (record.artifacts.size() >= impl.limits.max_artifacts_per_experiment) {
     return limits_error("experiment holds too many artifact references");
   }
-  if (trial.artifacts.size() >= impl.limits.max_artifacts_per_attempt) {
+  if (count_attempt_artifacts(record, request.artifact.attempt) >= impl.limits.max_artifacts_per_attempt) {
     return limits_error("attempt holds too many artifact references");
   }
-  if (request.artifact.locator.empty() ||
-      request.artifact.locator.size() > impl.limits.max_locator_length) {
-    return make_error(ErrorCode::INVALID_ARGUMENT, ErrorStage::OBSERVATION,
-                      "artifact locator is empty or too long");
-  }
-  if (request.artifact.provenance.size() > impl.limits.max_provenance_length) {
-    return make_error(ErrorCode::INVALID_ARGUMENT, ErrorStage::OBSERVATION,
-                      "artifact provenance text is too long");
+  const Status acceptable = impl.check_artifact(request.artifact);
+  if (!acceptable.ok()) {
+    return acceptable;
   }
   const std::map<ArtifactId, std::size_t>& index = impl.artifact_index[record.definition.id];
   const auto duplicate = index.find(request.artifact.id);
@@ -857,19 +868,13 @@ Status Coordinator::publish_artifact(const PublishArtifactRequest& request) {
   impl.artifact_index[record.definition.id][id] = record.artifacts.size() - 1;
   trial.artifacts.push_back(id);
   trial.updated_sequence = impl.next_sequence();
-  const Status persisted = impl.persist_locked();
-  if (!persisted.ok()) {
-    record.artifacts.pop_back();
-    impl.artifact_index[record.definition.id].erase(id);
-    trial.artifacts.pop_back();
-    return persisted;
-  }
-  return Status::success();
+  return mutation.commit();
 }
 
 Status Coordinator::commit_trial(const CommitTrialRequest& request) {
   Impl& impl = *impl_;
   std::unique_lock<std::shared_mutex> lock(impl.mutex);
+  Impl::Mutation mutation(impl);
 
   if (request.epoch != request.envelope.epoch || request.worker != request.envelope.worker ||
       request.boot != request.envelope.boot) {
@@ -917,19 +922,33 @@ Status Coordinator::commit_trial(const CommitTrialRequest& request) {
                       "trial completion requires at least one observation");
   }
 
-  const std::uint64_t sequence = impl.next_sequence();
-  std::vector<ArtifactId> registered;
+  if (!is_valid_transition(attempt.state, AttemptState::COMPLETED)) {
+    return invalid_transition_status("attempt", to_string(attempt.state), "COMPLETED");
+  }
+  // The completion is recorded as a whole or not at all, so every artifact is
+  // checked before the first one is recorded.
+  if (record.artifacts.size() + request.artifacts.size() > impl.limits.max_artifacts_per_experiment) {
+    return limits_error("experiment holds too many artifact references");
+  }
+  if (count_attempt_artifacts(record, attempt.id) + request.artifacts.size() >
+      impl.limits.max_artifacts_per_attempt) {
+    return limits_error("attempt holds too many artifact references");
+  }
+  std::map<ArtifactId, std::size_t>& artifact_index = impl.artifact_index[record.definition.id];
+  std::set<ArtifactId> submitted_ids;
   for (const ArtifactRecord& submitted : request.artifacts) {
-    if (record.artifacts.size() >= impl.limits.max_artifacts_per_experiment) {
-      return limits_error("experiment holds too many artifact references");
+    const Status acceptable = impl.check_artifact(submitted);
+    if (!acceptable.ok()) {
+      return acceptable;
     }
-    if (trial.artifacts.size() >= impl.limits.max_artifacts_per_attempt) {
-      return limits_error("attempt holds too many artifact references");
+    if (artifact_index.count(submitted.id) != 0 || !submitted_ids.insert(submitted.id).second) {
+      return make_error(ErrorCode::ALREADY_EXISTS, ErrorStage::IDENTITY,
+                        "artifact identity already exists in this experiment");
     }
-    if (submitted.locator.empty() || submitted.locator.size() > impl.limits.max_locator_length) {
-      return make_error(ErrorCode::INVALID_ARGUMENT, ErrorStage::OBSERVATION,
-                        "artifact locator is empty or too long");
-    }
+  }
+
+  const std::uint64_t sequence = impl.next_sequence();
+  for (const ArtifactRecord& submitted : request.artifacts) {
     ArtifactRecord artifact = submitted;
     artifact.experiment = record.definition.id;
     artifact.generation = record.definition.generation;
@@ -938,28 +957,11 @@ Status Coordinator::commit_trial(const CommitTrialRequest& request) {
     artifact.attempt = attempt.id;
     artifact.sequence = impl.next_sequence();
     artifact.current = true;
-    const ArtifactId id = artifact.id;
-    if (impl.artifact_index[record.definition.id].find(id) != impl.artifact_index[record.definition.id].end()) {
-      return make_error(ErrorCode::ALREADY_EXISTS, ErrorStage::IDENTITY,
-                        "artifact identity already exists in this experiment");
-    }
+    trial.artifacts.push_back(artifact.id);
+    artifact_index[artifact.id] = record.artifacts.size();
     record.artifacts.push_back(std::move(artifact));
-    impl.artifact_index[record.definition.id][id] = record.artifacts.size() - 1;
-    trial.artifacts.push_back(id);
-    registered.push_back(id);
   }
 
-  if (!is_valid_transition(attempt.state, AttemptState::COMPLETED)) {
-    for (const ArtifactId& id : registered) {
-      impl.artifact_index[record.definition.id].erase(id);
-    }
-    while (!registered.empty()) {
-      record.artifacts.pop_back();
-      trial.artifacts.pop_back();
-      registered.pop_back();
-    }
-    return invalid_transition_status("attempt", to_string(attempt.state), "COMPLETED");
-  }
   attempt.state = AttemptState::COMPLETED;
   attempt.committed = true;
   attempt.updated_sequence = sequence;
@@ -972,16 +974,13 @@ Status Coordinator::commit_trial(const CommitTrialRequest& request) {
   impl.log(record, "trial-committed trial=" + trial.id.to_string() + " attempt=" + attempt.id.to_string());
   (void)request.result_payload;
 
-  const Status persisted = impl.persist_locked();
-  if (!persisted.ok()) {
-    return persisted;
-  }
-  return Status::success();
+  return mutation.commit();
 }
 
 Status Coordinator::fail_trial(const FailTrialRequest& request) {
   Impl& impl = *impl_;
   std::unique_lock<std::shared_mutex> lock(impl.mutex);
+  Impl::Mutation mutation(impl);
 
   if (request.epoch != request.envelope.epoch || request.worker != request.envelope.worker ||
       request.boot != request.envelope.boot) {
@@ -994,7 +993,7 @@ Status Coordinator::fail_trial(const FailTrialRequest& request) {
   ExperimentRecord& record = *check.record;
   TrialRecord& trial = *check.trial;
   AttemptRecord& attempt = *check.attempt;
-  if (request.kind == FailureKind::NONE) {
+  if (request.kind == FailureKind::NONE || !is_defined(request.kind)) {
     return make_error(ErrorCode::INVALID_ARGUMENT, ErrorStage::LIFECYCLE,
                       "a failure must name a non-NONE failure kind");
   }
@@ -1004,38 +1003,10 @@ Status Coordinator::fail_trial(const FailTrialRequest& request) {
   attempt.failure_detail = request.detail;
   attempt.updated_sequence = sequence;
 
-  const bool retry_allowed = request.retryable && record.definition.retry_policy != RetryPolicy::NO_RETRY &&
-                             trial.attempt_count < record.definition.max_attempts_per_trial;
-  if (retry_allowed) {
-    trial.state = TrialState::READY;
-    trial.authoritative_attempt = TrialAttemptId{};
-    trial.next_attempt_number = TrialAttemptNumber::from_value(trial.attempt_count + 1);
-    trial.failure_kind = request.kind;
-    trial.failure_detail = request.detail;
-  } else {
-    trial.state = TrialState::FAILED;
-    trial.failure_kind = request.kind;
-    trial.failure_detail = request.detail;
-  }
-  trial.updated_sequence = sequence;
-
-  if (record.definition.partial_failure_policy == PartialFailurePolicy::INVALIDATE_BRANCH) {
-    const auto branch_iterator =
-        std::find_if(record.definition.branches.begin(), record.definition.branches.end(),
-                     [&trial](const BranchDefinition& branch) { return branch.id == trial.branch; });
-    if (branch_iterator != record.definition.branches.end() &&
-        is_valid_transition(branch_iterator->state, BranchState::INVALID)) {
-      branch_iterator->state = BranchState::INVALID;
-      impl.log(record, "branch-invalidated branch=" + trial.branch.to_string() + " reason=" + request.detail);
-    }
-  }
   impl.log(record, "trial-failed trial=" + trial.id.to_string() + " kind=" + std::string(to_string(request.kind)));
+  impl.end_attempt(record, trial, request.retryable, request.kind, request.detail, sequence);
 
-  const Status persisted = impl.persist_locked();
-  if (!persisted.ok()) {
-    return persisted;
-  }
-  return Status::success();
+  return mutation.commit();
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,6 +1017,7 @@ Status Coordinator::cancel_trial(TrialId trial_id, std::string reason) {
   Impl& impl = *impl_;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* owner = nullptr;
     TrialRecord* trial = nullptr;
     for (auto& entry : impl.state.experiments) {
@@ -1082,7 +1054,7 @@ Status Coordinator::cancel_trial(TrialId trial_id, std::string reason) {
     }
     owner->revision_sequence = sequence;
     impl.log(*owner, "trial-cancelled trial=" + trial_id.to_string() + " reason=" + reason);
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       return persisted;
     }
@@ -1095,6 +1067,7 @@ Status Coordinator::cancel_experiment(ExperimentId experiment, std::string reaso
   Impl& impl = *impl_;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* record = impl.find_experiment(experiment);
     if (record == nullptr) {
       return make_error(ErrorCode::NOT_FOUND, ErrorStage::LIFECYCLE, "experiment does not exist");
@@ -1129,7 +1102,7 @@ Status Coordinator::cancel_experiment(ExperimentId experiment, std::string reaso
     }
     record->revision_sequence = sequence;
     impl.log(*record, "experiment-cancelled reason=" + reason);
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       return persisted;
     }

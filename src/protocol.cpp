@@ -23,14 +23,18 @@ constexpr std::uint8_t kMaxObservationValidity = static_cast<std::uint8_t>(Obser
 constexpr std::uint8_t kMaxComparisonOp = static_cast<std::uint8_t>(ComparisonOp::REPORT_ONLY);
 constexpr std::uint8_t kMaxDecisionOutcome = static_cast<std::uint8_t>(DecisionOutcome::SUPERSEDED);
 constexpr std::uint8_t kMaxFailureKind = static_cast<std::uint8_t>(FailureKind::LIMIT_EXCEEDED);
-constexpr std::uint8_t kMaxReproducibilityStatus = static_cast<std::uint8_t>(ReproducibilityStatus::UNKNOWN);
 constexpr std::uint8_t kMaxSeedPolicy = static_cast<std::uint8_t>(SeedPolicy::NONE);
 constexpr std::uint8_t kMaxRetryPolicy = static_cast<std::uint8_t>(RetryPolicy::NO_RETRY);
 constexpr std::uint8_t kMaxPartialFailurePolicy = static_cast<std::uint8_t>(PartialFailurePolicy::RETRY_ALLOWED);
 constexpr std::uint8_t kMaxLateEvidencePolicy = static_cast<std::uint8_t>(LateEvidencePolicy::RETAIN_HISTORICAL);
-constexpr std::uint8_t kMaxProvenance = static_cast<std::uint8_t>(Provenance::UNSUPPORTED);
 constexpr std::uint8_t kMaxParameterKind = static_cast<std::uint8_t>(ParameterKind::BOOLEAN);
 constexpr std::uint16_t kMaxMessageType = static_cast<std::uint16_t>(MessageType::REVISE_HYPOTHESIS);
+constexpr std::uint8_t kMaxErrorCode = static_cast<std::uint8_t>(ErrorCode::INTERNAL);
+
+/// Most items one list of durable records may hold. Everything the governance
+/// core records must be readable again, so the per-experiment limits decide how
+/// long a list gets, and this bound only stops absurd counts.
+constexpr std::uint32_t kMaxRecordItems = 1u << 22;
 
 Status protocol_error(std::string reason) {
   return make_error(ErrorCode::PROTOCOL_ERROR, ErrorStage::VALIDATION, std::move(reason));
@@ -357,6 +361,10 @@ Result<std::uint32_t> PayloadReader::count(std::uint32_t max_value) {
   }
   if (value.value() > max_value) {
     return make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::LIMITS, "declared count exceeds bound");
+  }
+  if (value.value() > bytes_.size() - offset_) {
+    // Every item takes at least one byte.
+    return protocol_error("declared count exceeds the payload");
   }
   return value.value();
 }
@@ -738,7 +746,7 @@ void write_artifact(PayloadWriter& writer, const ArtifactRecord& artifact) {
   writer.boolean(artifact.digest_present);
   writer.boolean(artifact.size_present);
   writer.u64(artifact.size_bytes);
-  writer.text(artifact.provenance, 512);
+  writer.text(artifact.provenance, 1024);
   writer.boolean(artifact.current);
   writer.u64(artifact.sequence);
 }
@@ -781,7 +789,7 @@ Result<ArtifactRecord> read_artifact(PayloadReader& reader) {
   auto size_bytes = reader.u64();
   if (!size_bytes.ok()) return size_bytes.status();
   artifact.size_bytes = size_bytes.value();
-  auto provenance = reader.text(512);
+  auto provenance = reader.text(1024);
   if (!provenance.ok()) return provenance.status();
   artifact.provenance = std::move(provenance.value());
   auto current = reader.boolean();
@@ -1207,7 +1215,7 @@ void write_trial(PayloadWriter& writer, const TrialRecord& trial) {
   write_id(writer, trial.environment);
   writer.boolean(trial.environment_present);
   writer.text(trial.environment_fingerprint, 512);
-  write_vector<ArtifactId>(writer, trial.artifacts, 256,
+  write_vector<ArtifactId>(writer, trial.artifacts, kMaxRecordItems,
                             [&writer](const ArtifactId& value) { write_id(writer, value); });
   writer.text(trial.payload, 4096);
   writer.u64(trial.created_sequence);
@@ -1282,7 +1290,7 @@ Result<TrialRecord> read_trial(PayloadReader& reader) {
   auto fingerprint = reader.text(512);
   if (!fingerprint.ok()) return fingerprint.status();
   trial.environment_fingerprint = std::move(fingerprint.value());
-  auto artifact_count = reader.count(256);
+  auto artifact_count = reader.count(kMaxRecordItems);
   if (!artifact_count.ok()) return artifact_count.status();
   trial.artifacts.reserve(artifact_count.value());
   for (std::uint32_t index = 0; index < artifact_count.value(); ++index) {
@@ -1394,8 +1402,8 @@ void write_decision(PayloadWriter& writer, const Decision& decision) {
   write_enum(writer, decision.outcome);
   write_enum(writer, decision.reason_kind);
   writer.text(decision.reason, 4096);
-  write_vector<ConstraintResult>(writer, decision.constraints, 512, [&writer](const ConstraintResult& value) {
-    writer.text(value.name, 128);
+  write_vector<ConstraintResult>(writer, decision.constraints, kMaxRecordItems, [&writer](const ConstraintResult& value) {
+    writer.text(value.name, 256);
     writer.boolean(value.passed);
     writer.text(value.detail, 512);
   });
@@ -1434,13 +1442,13 @@ void write_decision(PayloadWriter& writer, const Decision& decision) {
       writer.u32(aggregate.invalid_count);
       writer.u32(aggregate.missing_count);
       writer.u32(aggregate.unsupported_count);
-      write_vector<double>(writer, aggregate.raw_values, 4096, [&writer](double raw) { writer.real(raw); });
-      write_vector<std::string>(writer, aggregate.trial_order, 4096, [&writer](const std::string& value) {
-        writer.text(value, 64);
+      write_vector<double>(writer, aggregate.raw_values, kMaxRecordItems, [&writer](double raw) { writer.real(raw); });
+      write_vector<std::string>(writer, aggregate.trial_order, kMaxRecordItems, [&writer](const std::string& trial) {
+        writer.text(trial, 64);
       });
     });
   });
-  write_vector<RejectedEvidence>(writer, decision.rejected_evidence, 4096, [&writer](const RejectedEvidence& value) {
+  write_vector<RejectedEvidence>(writer, decision.rejected_evidence, kMaxRecordItems, [&writer](const RejectedEvidence& value) {
     writer.text(value.kind, 64);
     writer.u64(value.identifier);
     writer.u8(static_cast<std::uint8_t>(value.reason));
@@ -1503,12 +1511,12 @@ Result<Decision> read_decision(PayloadReader& reader) {
   if (!reason.ok()) return reason.status();
   decision.reason = std::move(reason.value());
 
-  auto constraint_count = reader.count(512);
+  auto constraint_count = reader.count(kMaxRecordItems);
   if (!constraint_count.ok()) return constraint_count.status();
   decision.constraints.reserve(constraint_count.value());
   for (std::uint32_t index = 0; index < constraint_count.value(); ++index) {
     ConstraintResult constraint;
-    auto name = reader.text(128);
+    auto name = reader.text(256);
     if (!name.ok()) return name.status();
     constraint.name = std::move(name.value());
     auto passed = reader.boolean();
@@ -1632,7 +1640,7 @@ Result<Decision> read_decision(PayloadReader& reader) {
       auto unsupported = reader.u32();
       if (!unsupported.ok()) return unsupported.status();
       aggregate.unsupported_count = unsupported.value();
-      auto raw_count = reader.count(4096);
+      auto raw_count = reader.count(kMaxRecordItems);
       if (!raw_count.ok()) return raw_count.status();
       aggregate.raw_values.reserve(raw_count.value());
       for (std::uint32_t raw_index = 0; raw_index < raw_count.value(); ++raw_index) {
@@ -1640,7 +1648,7 @@ Result<Decision> read_decision(PayloadReader& reader) {
         if (!raw.ok()) return raw.status();
         aggregate.raw_values.push_back(raw.value());
       }
-      auto order_count = reader.count(4096);
+      auto order_count = reader.count(kMaxRecordItems);
       if (!order_count.ok()) return order_count.status();
       aggregate.trial_order.reserve(order_count.value());
       for (std::uint32_t order_index = 0; order_index < order_count.value(); ++order_index) {
@@ -1653,9 +1661,8 @@ Result<Decision> read_decision(PayloadReader& reader) {
     decision.evidence.push_back(std::move(evidence));
   }
 
-  auto rejection_count = reader.count(4096);
+  auto rejection_count = reader.count(kMaxRecordItems);
   if (!rejection_count.ok()) return rejection_count.status();
-  decision.rejected_evidence.reserve(rejection_count.value());
   for (std::uint32_t index = 0; index < rejection_count.value(); ++index) {
     RejectedEvidence rejection;
     auto kind = reader.text(64);
@@ -1664,9 +1671,9 @@ Result<Decision> read_decision(PayloadReader& reader) {
     auto identifier = reader.u64();
     if (!identifier.ok()) return identifier.status();
     rejection.identifier = identifier.value();
-    auto reason_byte = reader.u8();
-    if (!reason_byte.ok()) return reason_byte.status();
-    rejection.reason = static_cast<ErrorCode>(reason_byte.value());
+    auto rejection_reason = read_enum<ErrorCode>(reader, kMaxErrorCode, "error code");
+    if (!rejection_reason.ok()) return rejection_reason.status();
+    rejection.reason = rejection_reason.value();
     auto detail = reader.text(512);
     if (!detail.ok()) return detail.status();
     rejection.detail = std::move(detail.value());
@@ -1764,9 +1771,9 @@ Result<RejectedEvidence> read_rejected_evidence(PayloadReader& reader) {
   auto identifier = reader.u64();
   if (!identifier.ok()) return identifier.status();
   evidence.identifier = identifier.value();
-  auto reason = reader.u8();
+  auto reason = read_enum<ErrorCode>(reader, kMaxErrorCode, "error code");
   if (!reason.ok()) return reason.status();
-  evidence.reason = static_cast<ErrorCode>(reason.value());
+  evidence.reason = reason.value();
   auto detail = reader.text(512);
   if (!detail.ok()) return detail.status();
   evidence.detail = std::move(detail.value());
@@ -1824,7 +1831,7 @@ Result<WorkerIncarnation> read_worker_incarnation(PayloadReader& reader) {
 void write_experiment_record(PayloadWriter& writer, const ExperimentRecord& record) {
   write_experiment_definition(writer, record.definition);
   write_hypothesis(writer, record.hypothesis);
-  write_vector<Hypothesis>(writer, record.hypothesis_history, 4096, [&writer](const Hypothesis& value) {
+  write_vector<Hypothesis>(writer, record.hypothesis_history, kMaxRecordItems, [&writer](const Hypothesis& value) {
     write_hypothesis(writer, value);
   });
   write_enum(writer, record.state);
@@ -1838,31 +1845,31 @@ void write_experiment_record(PayloadWriter& writer, const ExperimentRecord& reco
       trials.push_back(entry.second);
     }
     return trials;
-  }(), 4096, [&writer](const TrialRecord& value) { write_trial(writer, value); });
+  }(), kMaxRecordItems, [&writer](const TrialRecord& value) { write_trial(writer, value); });
 
   std::vector<AttemptRecord> attempts;
   attempts.reserve(record.attempts.size());
   for (const auto& entry : record.attempts) {
     attempts.push_back(entry.second);
   }
-  write_vector<AttemptRecord>(writer, attempts, 32768, [&writer](const AttemptRecord& value) {
+  write_vector<AttemptRecord>(writer, attempts, kMaxRecordItems, [&writer](const AttemptRecord& value) {
     write_attempt(writer, value);
   });
-  write_vector<Observation>(writer, record.observations, 1u << 20, [&writer](const Observation& value) {
+  write_vector<Observation>(writer, record.observations, kMaxRecordItems, [&writer](const Observation& value) {
     write_observation(writer, value);
   });
-  write_vector<ArtifactRecord>(writer, record.artifacts, 65536, [&writer](const ArtifactRecord& value) {
+  write_vector<ArtifactRecord>(writer, record.artifacts, kMaxRecordItems, [&writer](const ArtifactRecord& value) {
     write_artifact(writer, value);
   });
-  write_vector<Decision>(writer, record.decisions, 1024, [&writer](const Decision& value) {
+  write_vector<Decision>(writer, record.decisions, kMaxRecordItems, [&writer](const Decision& value) {
     write_decision(writer, value);
   });
-  write_vector<RollbackPoint>(writer, record.rollback_points, 1024, [&writer](const RollbackPoint& value) {
+  write_vector<RollbackPoint>(writer, record.rollback_points, kMaxRecordItems, [&writer](const RollbackPoint& value) {
     write_rollback_point(writer, value);
   });
-  write_vector<RejectedEvidence>(writer, record.rejected_evidence, 65536,
+  write_vector<RejectedEvidence>(writer, record.rejected_evidence, kMaxRecordItems,
                                  [&writer](const RejectedEvidence& value) { write_rejected_evidence(writer, value); });
-  write_vector<std::string>(writer, record.lifecycle_log, 65536, [&writer](const std::string& value) {
+  write_vector<std::string>(writer, record.lifecycle_log, kMaxRecordItems, [&writer](const std::string& value) {
     writer.text(value, 512);
   });
 }
@@ -1876,9 +1883,8 @@ Result<ExperimentRecord> read_experiment_record(PayloadReader& reader) {
   if (!hypothesis.ok()) return hypothesis.status();
   record.hypothesis = hypothesis.value();
 
-  auto history_count = reader.count(4096);
+  auto history_count = reader.count(kMaxRecordItems);
   if (!history_count.ok()) return history_count.status();
-  record.hypothesis_history.reserve(history_count.value());
   for (std::uint32_t index = 0; index < history_count.value(); ++index) {
     auto entry = read_hypothesis(reader);
     if (!entry.ok()) return entry.status();
@@ -1894,7 +1900,7 @@ Result<ExperimentRecord> read_experiment_record(PayloadReader& reader) {
   if (!created_sequence.ok()) return created_sequence.status();
   record.created_sequence = created_sequence.value();
 
-  auto trial_count = reader.count(4096);
+  auto trial_count = reader.count(kMaxRecordItems);
   if (!trial_count.ok()) return trial_count.status();
   for (std::uint32_t index = 0; index < trial_count.value(); ++index) {
     auto trial = read_trial(reader);
@@ -1908,7 +1914,7 @@ Result<ExperimentRecord> read_experiment_record(PayloadReader& reader) {
     }
   }
 
-  auto attempt_count = reader.count(32768);
+  auto attempt_count = reader.count(kMaxRecordItems);
   if (!attempt_count.ok()) return attempt_count.status();
   for (std::uint32_t index = 0; index < attempt_count.value(); ++index) {
     auto attempt = read_attempt(reader);
@@ -1922,54 +1928,48 @@ Result<ExperimentRecord> read_experiment_record(PayloadReader& reader) {
     }
   }
 
-  auto observation_count = reader.count(1u << 20);
+  auto observation_count = reader.count(kMaxRecordItems);
   if (!observation_count.ok()) return observation_count.status();
-  record.observations.reserve(observation_count.value());
   for (std::uint32_t index = 0; index < observation_count.value(); ++index) {
     auto observation = read_observation(reader);
     if (!observation.ok()) return observation.status();
     record.observations.push_back(observation.value());
   }
 
-  auto artifact_count = reader.count(65536);
+  auto artifact_count = reader.count(kMaxRecordItems);
   if (!artifact_count.ok()) return artifact_count.status();
-  record.artifacts.reserve(artifact_count.value());
   for (std::uint32_t index = 0; index < artifact_count.value(); ++index) {
     auto artifact = read_artifact(reader);
     if (!artifact.ok()) return artifact.status();
     record.artifacts.push_back(artifact.value());
   }
 
-  auto decision_count = reader.count(1024);
+  auto decision_count = reader.count(kMaxRecordItems);
   if (!decision_count.ok()) return decision_count.status();
-  record.decisions.reserve(decision_count.value());
   for (std::uint32_t index = 0; index < decision_count.value(); ++index) {
     auto decision = read_decision(reader);
     if (!decision.ok()) return decision.status();
     record.decisions.push_back(decision.value());
   }
 
-  auto rollback_count = reader.count(1024);
+  auto rollback_count = reader.count(kMaxRecordItems);
   if (!rollback_count.ok()) return rollback_count.status();
-  record.rollback_points.reserve(rollback_count.value());
   for (std::uint32_t index = 0; index < rollback_count.value(); ++index) {
     auto point = read_rollback_point(reader);
     if (!point.ok()) return point.status();
     record.rollback_points.push_back(point.value());
   }
 
-  auto rejection_count = reader.count(65536);
+  auto rejection_count = reader.count(kMaxRecordItems);
   if (!rejection_count.ok()) return rejection_count.status();
-  record.rejected_evidence.reserve(rejection_count.value());
   for (std::uint32_t index = 0; index < rejection_count.value(); ++index) {
     auto rejection = read_rejected_evidence(reader);
     if (!rejection.ok()) return rejection.status();
     record.rejected_evidence.push_back(rejection.value());
   }
 
-  auto log_count = reader.count(65536);
+  auto log_count = reader.count(kMaxRecordItems);
   if (!log_count.ok()) return log_count.status();
-  record.lifecycle_log.reserve(log_count.value());
   for (std::uint32_t index = 0; index < log_count.value(); ++index) {
     auto line = reader.text(512);
     if (!line.ok()) return line.status();

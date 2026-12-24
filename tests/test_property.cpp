@@ -201,7 +201,6 @@ struct InvariantDriver {
       }
     }
 
-    std::uint64_t committed_completions = 0;
     std::set<std::uint64_t> observation_ids;
     for (const auto& trial : state.trials) {
       if (trial.trial.committed_attempts > 1) {
@@ -230,7 +229,6 @@ struct InvariantDriver {
                                               std::to_string(step));
         ok = false;
       }
-      committed_completions += trial.trial.committed_attempts;
       if (trial.trial.state == ef::TrialState::COMPLETED && trial.trial.committed_attempts != 1) {
         ef_test::fail(__FILE__, __LINE__, "completed trial has no authoritative completion at step " +
                                               std::to_string(step));

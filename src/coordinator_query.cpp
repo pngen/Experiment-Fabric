@@ -107,16 +107,19 @@ Result<ReproducibilityRecord> Coordinator::reproducibility(ExperimentId experime
   result.seed = branch->seed;
   result.parameters = branch->parameters;
 
-  for (const auto& entry : record->trials) {
-    const TrialRecord& trial = entry.second;
-    if (trial.branch != branch_id || trial.state != TrialState::COMPLETED) {
-      continue;
+  // The record describes the current authority: only what the authoritative
+  // attempts of the current generation produced belongs to it.
+  for (const TrialRecord* current : impl.authoritative_trials(*record, branch_id)) {
+    const TrialRecord& trial = *current;
+    for (const ArtifactRecord& artifact : record->artifacts) {
+      if (artifact.attempt == trial.authoritative_attempt) {
+        result.artifacts.push_back(artifact.id);
+      }
     }
-    if (trial.generation != record->definition.generation || trial.committed_attempts != 1) {
-      continue;
-    }
-    for (const ArtifactId& artifact : trial.artifacts) {
-      result.artifacts.push_back(artifact);
+    for (const Observation& observation : record->observations) {
+      if (observation.attempt == trial.authoritative_attempt && observation.validity == ObservationValidity::VALID) {
+        ++result.observation_count;
+      }
     }
     const auto attempt_iterator = record->attempts.find(trial.authoritative_attempt);
     if (attempt_iterator != record->attempts.end()) {
@@ -129,11 +132,6 @@ Result<ReproducibilityRecord> Coordinator::reproducibility(ExperimentId experime
     }
   }
   std::sort(result.artifacts.begin(), result.artifacts.end());
-  for (const Observation& observation : record->observations) {
-    if (observation.branch == branch_id && observation.validity == ObservationValidity::VALID) {
-      ++result.observation_count;
-    }
-  }
 
   if (!record->definition.provenance.empty()) {
     result.executable_identity = record->definition.provenance;
@@ -146,7 +144,8 @@ Result<ReproducibilityRecord> Coordinator::reproducibility(ExperimentId experime
   if (!branch->input_set_present) {
     result.missing_materials.push_back("input-set-identity");
   }
-  if (!branch->seed.has_value() && !record->definition.experiment_seed.has_value()) {
+  if (record->definition.seed_policy != SeedPolicy::NONE && !branch->seed.has_value() &&
+      !record->definition.experiment_seed.has_value()) {
     result.missing_materials.push_back("seed");
   }
   if (result.producer_identity.empty()) {
@@ -155,7 +154,7 @@ Result<ReproducibilityRecord> Coordinator::reproducibility(ExperimentId experime
   if (result.artifacts.empty()) {
     result.missing_materials.push_back("artifact-references");
   }
-  if (result.environment_fingerprint.empty()) {
+  if (result.executable_identity.empty()) {
     result.missing_materials.push_back("executable-identity");
   }
   std::sort(result.missing_materials.begin(), result.missing_materials.end());

@@ -4,6 +4,7 @@
 #ifndef EXPERIMENT_FABRIC_ERROR_HPP
 #define EXPERIMENT_FABRIC_ERROR_HPP
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>

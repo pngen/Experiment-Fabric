@@ -48,15 +48,20 @@ Result<Frame> Client::request(MessageType type, std::span<const std::uint8_t> pa
   if (outbound_observer_) {
     outbound_observer_(encoded.value());
   }
+  // After a failed exchange the position in the stream is unknown, so the next
+  // request must not read the answer that belongs to this one.
   const Status sent = connection_->send_all(encoded.value());
   if (!sent.ok()) {
+    (void)close();
     return sent;
   }
   auto reply = connection_->receive_frame(limits_);
   if (!reply.ok()) {
+    (void)close();
     return reply.status();
   }
   if (reply.value().correlation != frame.correlation) {
+    (void)close();
     return make_error(ErrorCode::PROTOCOL_ERROR, ErrorStage::TRANSPORT,
                       "reply correlation does not match the outstanding request");
   }

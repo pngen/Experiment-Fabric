@@ -20,6 +20,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace ef_test {
@@ -83,6 +85,7 @@ void register_spawned_process(std::uint64_t process_id) {
 
 std::uint32_t terminate_spawned_processes() {
   std::uint32_t forced = 0;
+#if defined(_WIN32)
   for (const std::uint64_t identifier : spawned_processes()) {
     HANDLE handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
                                 static_cast<DWORD>(identifier));
@@ -97,6 +100,7 @@ std::uint32_t terminate_spawned_processes() {
     }
     (void)CloseHandle(handle);
   }
+#endif
   spawned_processes().clear();
   return forced;
 }
@@ -126,7 +130,14 @@ int run_all(int argc, char** argv) {
   }
 
   std::error_code error;
-  g_scratch_root = std::filesystem::temp_directory_path(error) / "experiment-fabric-tests";
+#if defined(_WIN32)
+  const unsigned long long process = GetCurrentProcessId();
+#else
+  const unsigned long long process = static_cast<unsigned long long>(::getpid());
+#endif
+  // One directory per process: the suite may run several times side by side.
+  g_scratch_root =
+      std::filesystem::temp_directory_path(error) / ("experiment-fabric-tests-" + std::to_string(process));
   std::filesystem::remove_all(g_scratch_root, error);
   std::filesystem::create_directories(g_scratch_root, error);
 

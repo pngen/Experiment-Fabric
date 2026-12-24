@@ -9,6 +9,7 @@
 #include <iostream>
 #include <string>
 
+#include "arguments.hpp"
 #include "experiment_fabric/version.hpp"
 #include "experiment_fabric/worker.hpp"
 #include "scenarios.hpp"
@@ -78,19 +79,19 @@ int main(int argc, char** argv) {
         frame_log = value;
       } else if (argument == "--port") {
         if (!take_value(argc, argv, index, value)) return 2;
-        port = static_cast<std::uint16_t>(std::stoul(value));
+        if (!ef_tools::parse_number(argument, value, port)) return 2;
       } else if (argument == "--worker") {
         if (!take_value(argc, argv, index, value)) return 2;
-        worker_identity = std::stoull(value);
+        if (!ef_tools::parse_number(argument, value, worker_identity)) return 2;
       } else if (argument == "--claims") {
         if (!take_value(argc, argv, index, value)) return 2;
-        claims = static_cast<std::uint32_t>(std::stoul(value));
+        if (!ef_tools::parse_number(argument, value, claims)) return 2;
       } else if (argument == "--cycles") {
         if (!take_value(argc, argv, index, value)) return 2;
-        cycles = std::stoull(value);
+        if (!ef_tools::parse_number(argument, value, cycles)) return 2;
       } else if (argument == "--die-after-publish") {
         if (!take_value(argc, argv, index, value)) return 2;
-        die_after_publish = std::stoull(value);
+        if (!ef_tools::parse_number(argument, value, die_after_publish)) return 2;
       } else {
         std::cerr << "unknown argument: " << argument << "\n";
         print_usage();

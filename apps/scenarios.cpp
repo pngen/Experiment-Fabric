@@ -242,9 +242,10 @@ TrialOutcome run_workload(const std::string& name, const TrialAssignment& assign
     }
   }
 
-  const std::optional<std::uint64_t> trial_seed =
-      assignment.envelope.trial.valid() ? std::optional<std::uint64_t>(assignment.envelope.trial.value() * 2654435761ull)
-                                        : std::nullopt;
+  std::optional<std::uint64_t> trial_seed;
+  if (assignment.envelope.trial.valid()) {
+    trial_seed = assignment.envelope.trial.value() * 2654435761ull;
+  }
   outcome.succeeded = true;
   std::size_t emitted = 0;
   for (const AssignedMetric& metric : assignment.metrics) {

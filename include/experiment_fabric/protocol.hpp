@@ -156,7 +156,7 @@ class PayloadWriter {
   [[nodiscard]] std::vector<std::uint8_t> take() && { return std::move(bytes_); }
 
  private:
-  const Limits& limits_;
+  [[maybe_unused]] const Limits& limits_;
   std::vector<std::uint8_t> bytes_;
 };
 

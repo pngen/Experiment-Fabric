@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 

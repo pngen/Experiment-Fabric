@@ -15,10 +15,6 @@ Status lifecycle_error(ErrorCode code, std::string reason) {
   return make_error(code, ErrorStage::LIFECYCLE, std::move(reason));
 }
 
-Status decision_error(std::string reason) {
-  return make_error(ErrorCode::INSUFFICIENT_EVIDENCE, ErrorStage::DECISION, std::move(reason));
-}
-
 std::string metric_name(const ExperimentRecord& record, MetricId id) {
   for (const MetricDefinition& metric : record.definition.metrics) {
     if (metric.id == id) {
@@ -28,15 +24,27 @@ std::string metric_name(const ExperimentRecord& record, MetricId id) {
   return std::string("metric#") + id.to_string();
 }
 
+/// Distance of a value to the metric's target range; zero inside it.
+double target_distance(const MetricDefinition& metric, double value) {
+  if (metric.target_low.has_value() && value < *metric.target_low) {
+    return *metric.target_low - value;
+  }
+  if (metric.target_high.has_value() && value > *metric.target_high) {
+    return value - *metric.target_high;
+  }
+  return std::isnan(value) ? value : 0.0;
+}
+
 /// Signed improvement of candidate over baseline in the direction the metric
 /// declares. Positive always means "better".
-double improvement(MetricDirection direction, double baseline, double candidate) {
-  switch (direction) {
+double improvement(const MetricDefinition& metric, double baseline, double candidate) {
+  switch (metric.direction) {
     case MetricDirection::MINIMIZE:
       return baseline - candidate;
     case MetricDirection::MAXIMIZE:
       return candidate - baseline;
     case MetricDirection::TARGET:
+      return target_distance(metric, baseline) - target_distance(metric, candidate);
     case MetricDirection::INFORMATIONAL:
       return candidate - baseline;
   }
@@ -168,8 +176,29 @@ void Coordinator::Impl::apply_constraints(const ExperimentRecord& record, const 
     }
   }
 
+  // The policy speaks of any invalid observation, so optional metrics count too.
+  const auto check_invalid = [&](const MetricDefinition& metric) {
+    if (!policy.reject_on_any_invalid_observation) {
+      return;
+    }
+    std::uint32_t invalid = 0;
+    const MetricAggregate* counted = nullptr;
+    if (candidate_evidence != nullptr && branch_has_metric(*candidate_evidence, metric.id, &counted)) {
+      invalid += counted->invalid_count;
+    }
+    if (baseline_evidence != nullptr && branch_has_metric(*baseline_evidence, metric.id, &counted)) {
+      invalid += counted->invalid_count;
+    }
+    add("no_invalid_observations:" + metric.name, invalid == 0, "invalid=" + std::to_string(invalid));
+    if (invalid != 0) {
+      fail(DecisionOutcome::INVALID, FailureKind::INVALID_OBSERVATION,
+           "the policy rejects any decision supported by unresolved invalid observations");
+    }
+  };
+
   for (const MetricDefinition& metric : record.definition.metrics) {
     if (!metric.required) {
+      check_invalid(metric);
       continue;
     }
     const MetricAggregate* aggregate = nullptr;
@@ -204,47 +233,29 @@ void Coordinator::Impl::apply_constraints(const ExperimentRecord& record, const 
              "a required metric holds fewer valid observations than the policy requires on the baseline branch");
       }
     }
-    if (policy.reject_on_any_invalid_observation) {
-      std::uint32_t invalid = 0;
-      if (candidate_evidence != nullptr && branch_has_metric(*candidate_evidence, metric.id, &aggregate) &&
-          aggregate != nullptr) {
-        invalid += aggregate->invalid_count;
-      }
-      if (baseline_evidence != nullptr &&
-          branch_has_metric(*baseline_evidence, metric.id, &aggregate) && aggregate != nullptr) {
-        invalid += aggregate->invalid_count;
-      }
-      add("no_invalid_observations:" + metric.name, invalid == 0,
-          "invalid=" + std::to_string(invalid));
-      if (invalid != 0) {
-        fail(DecisionOutcome::INVALID, FailureKind::INVALID_OBSERVATION,
-             "the policy rejects any decision supported by unresolved invalid observations");
-      }
-    }
+    check_invalid(metric);
   }
 
   if (policy.require_environment_match) {
     std::set<std::string> fingerprints;
     std::uint32_t missing = 0;
-    for (const TrialRecord& trial : [&record, &candidate, baseline]() {
-           std::vector<TrialRecord> trials;
-           for (const auto& entry : record.trials) {
-             if (entry.second.state != TrialState::COMPLETED) {
-               continue;
-             }
-             if (entry.second.branch == candidate.id || (baseline != nullptr && entry.second.branch == baseline->id)) {
-               trials.push_back(entry.second);
-             }
-           }
-           return trials;
-         }()) {
+    // Only the trials the comparison rests on: completed trials of a superseded
+    // generation say nothing about it.
+    std::vector<const TrialRecord*> compared = authoritative_trials(record, candidate.id);
+    if (baseline != nullptr) {
+      const std::vector<const TrialRecord*> reference = authoritative_trials(record, baseline->id);
+      compared.insert(compared.end(), reference.begin(), reference.end());
+    }
+    for (const TrialRecord* compared_trial : compared) {
+      const TrialRecord& trial = *compared_trial;
       if (trial.environment_fingerprint.empty()) {
         ++missing;
       } else {
         fingerprints.insert(trial.environment_fingerprint);
       }
     }
-    const bool matched = fingerprints.size() <= 1;
+    // An undeclared environment is not known to match a declared one.
+    const bool matched = fingerprints.empty() || (fingerprints.size() == 1 && missing == 0);
     add("environment_match", matched,
         matched ? (fingerprints.empty() ? "no environment fingerprint declared" : *fingerprints.begin())
                 : "compared branches were produced under different environment fingerprints");
@@ -340,10 +351,8 @@ Decision Coordinator::Impl::build_decision(const ExperimentRecord& record, Branc
   bool any_nonzero_delta = false;
   std::string first_failed_metric;
   for (const ComparisonRule& rule : rules) {
-    if (rule.op == ComparisonOp::REPORT_ONLY) {
-      continue;
-    }
-    any_decisive = true;
+    const bool decisive = rule.op != ComparisonOp::REPORT_ONLY;
+    any_decisive = any_decisive || decisive;
     const MetricDefinition* metric = nullptr;
     for (const MetricDefinition& definition : record.definition.metrics) {
       if (definition.id == rule.metric) {
@@ -363,26 +372,29 @@ Decision Coordinator::Impl::build_decision(const ExperimentRecord& record, Branc
     const bool have_baseline =
         baseline_evidence != nullptr && branch_has_metric(*baseline_evidence, rule.metric, &baseline_aggregate) &&
         baseline_aggregate != nullptr && baseline_aggregate->present;
-    factor.has_values = have_candidate && have_baseline;
+    // A range concerns the candidate alone, and a category has no numeric value.
+    const bool numeric = metric != nullptr && metric->kind != MetricKind::CATEGORICAL;
+    factor.has_values =
+        numeric && have_candidate && (have_baseline || (rule.op == ComparisonOp::TARGET_RANGE && baseline == nullptr));
     const std::string name = metric_name(record, rule.metric);
     if (!factor.has_values) {
-      factor.satisfied = false;
-      factor.decisive = true;
+      factor.satisfied = !decisive;
+      factor.decisive = decisive;
       factor.detail = "comparison factor " + name + " could not be evaluated: authoritative aggregate missing";
-      any_decisive_failed = true;
-      if (first_failed_metric.empty()) {
+      any_decisive_failed = any_decisive_failed || decisive;
+      if (decisive && first_failed_metric.empty()) {
         first_failed_metric = name;
       }
       decision.factors.push_back(std::move(factor));
       continue;
     }
-    factor.baseline_value = baseline_aggregate->value;
+    factor.baseline_value = have_baseline ? baseline_aggregate->value : 0.0;
     factor.candidate_value = candidate_aggregate->value;
-    factor.delta = factor.candidate_value - factor.baseline_value;
-    if (factor.delta != 0.0) {
+    factor.delta = have_baseline ? factor.candidate_value - factor.baseline_value : 0.0;
+    if (decisive && (factor.delta != 0.0 || !have_baseline)) {
+      // Without a baseline there is nothing the candidate could tie with.
       any_nonzero_delta = true;
     }
-    const MetricDirection direction = metric == nullptr ? MetricDirection::MINIMIZE : metric->direction;
     switch (rule.op) {
       case ComparisonOp::GREATER_THAN:
         factor.satisfied = factor.candidate_value > factor.baseline_value + rule.threshold;
@@ -391,10 +403,10 @@ Decision Coordinator::Impl::build_decision(const ExperimentRecord& record, Branc
         factor.satisfied = factor.candidate_value < factor.baseline_value - rule.threshold;
         break;
       case ComparisonOp::MIN_IMPROVEMENT:
-        factor.satisfied = improvement(direction, factor.baseline_value, factor.candidate_value) >= rule.threshold;
+        factor.satisfied = improvement(*metric, factor.baseline_value, factor.candidate_value) >= rule.threshold;
         break;
       case ComparisonOp::MAX_REGRESSION_TOLERANCE:
-        factor.satisfied = (-improvement(direction, factor.baseline_value, factor.candidate_value)) <= rule.threshold;
+        factor.satisfied = (-improvement(*metric, factor.baseline_value, factor.candidate_value)) <= rule.threshold;
         break;
       case ComparisonOp::TARGET_RANGE:
         factor.satisfied = factor.candidate_value >= rule.target_low && factor.candidate_value <= rule.target_high;
@@ -409,12 +421,16 @@ Decision Coordinator::Impl::build_decision(const ExperimentRecord& record, Branc
           for (std::size_t index = 0; index < pairs; ++index) {
             const double candidate_value = candidate_aggregate->raw_values[index];
             const double baseline_value = baseline_aggregate->raw_values[index];
-            if (improvement(direction, baseline_value, candidate_value) > 0.0) {
+            if (improvement(*metric, baseline_value, candidate_value) > 0.0) {
               ++wins;
             }
           }
           const double fraction = static_cast<double>(wins) / static_cast<double>(pairs);
-          factor.satisfied = fraction >= rule.threshold;
+          // The policy sets the least fraction, a rule may ask for more.
+          const double required = std::max(
+              rule.threshold, static_cast<double>(record.definition.policy.majority_wins_min_basis_points) / 10000.0);
+          factor.satisfied = fraction >= required;
+          factor.threshold = required;
           factor.delta = fraction;
         }
         break;
@@ -423,10 +439,11 @@ Decision Coordinator::Impl::build_decision(const ExperimentRecord& record, Branc
         factor.satisfied = true;
         break;
     }
-    factor.decisive = true;
-    factor.detail = "metric " + name + " baseline=" + std::to_string(factor.baseline_value) +
+    factor.decisive = decisive;
+    factor.detail = "metric " + name + " baseline=" +
+                    (have_baseline ? std::to_string(factor.baseline_value) : std::string("none")) +
                     " candidate=" + std::to_string(factor.candidate_value) +
-                    " threshold=" + std::to_string(rule.threshold);
+                    " threshold=" + std::to_string(factor.threshold);
     if (!factor.satisfied) {
       any_decisive_failed = true;
       if (first_failed_metric.empty()) {
@@ -454,10 +471,13 @@ Decision Coordinator::Impl::build_decision(const ExperimentRecord& record, Branc
       }
       const double reference = std::fabs(baseline_aggregate->value) > 1e-12 ? std::fabs(baseline_aggregate->value) : 1.0;
       score += static_cast<double>(metric.weight) *
-               (improvement(metric.direction, baseline_aggregate->value, candidate_aggregate->value) / reference);
+               (improvement(metric, baseline_aggregate->value, candidate_aggregate->value) / reference);
       evaluated = true;
     }
     if (evaluated) {
+      // The score the policy opted into decides like any other factor.
+      any_decisive = true;
+      any_nonzero_delta = any_nonzero_delta || score != 0.0;
       ComparisonFactor factor;
       factor.metric = MetricId{};
       factor.op = ComparisonOp::REPORT_ONLY;
@@ -515,12 +535,21 @@ Result<Decision> Coordinator::finalize_experiment(ExperimentId experiment, Branc
   Decision decision;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* record = impl.find_experiment(experiment);
     if (record == nullptr) {
       return make_error(ErrorCode::NOT_FOUND, ErrorStage::DECISION, "experiment does not exist");
     }
     if (record->state == ExperimentState::FINALIZED) {
       return lifecycle_error(ErrorCode::INVALID_TRANSITION, "the experiment already holds an authoritative decision");
+    }
+    if (impl.find_branch(*record, candidate) == nullptr) {
+      // A mistyped identity must not close the experiment, and a decision about
+      // an unknown branch could never be loaded again.
+      return make_error(ErrorCode::NOT_FOUND, ErrorStage::DECISION, "the candidate branch does not exist");
+    }
+    if (record->rollback_points.size() >= impl.limits.max_decisions_per_experiment) {
+      return make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::LIMITS, "too many rollback points");
     }
     if (record->decisions.size() >= impl.limits.max_decisions_per_experiment) {
       return make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::LIMITS, "too many decisions");
@@ -541,10 +570,9 @@ Result<Decision> Coordinator::finalize_experiment(ExperimentId experiment, Branc
         record->state = ExperimentState::FINALIZED;
         break;
       case DecisionOutcome::CANCELLED:
-        record->state = ExperimentState::CANCELLED;
-        break;
       case DecisionOutcome::SUPERSEDED:
-        record->state = ExperimentState::SUPERSEDED;
+        // The outcome reports a state the experiment or the candidate branch is
+        // already in. A superseded branch does not supersede the experiment.
         break;
       case DecisionOutcome::INCONCLUSIVE:
       case DecisionOutcome::INSUFFICIENT_EVIDENCE:
@@ -575,7 +603,7 @@ Result<Decision> Coordinator::finalize_experiment(ExperimentId experiment, Branc
     record->revision_sequence = sequence;
     impl.log(*record, std::string("experiment-finalized outcome=") + std::string(to_string(built.outcome)) +
                           " decision=" + built.id.to_string());
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       return persisted;
     }
@@ -588,6 +616,7 @@ Status Coordinator::rollback(ExperimentId experiment, ExperimentGeneration targe
   Impl& impl = *impl_;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* record = impl.find_experiment(experiment);
     if (record == nullptr) {
       return make_error(ErrorCode::NOT_FOUND, ErrorStage::LIFECYCLE, "experiment does not exist");
@@ -609,6 +638,9 @@ Status Coordinator::rollback(ExperimentId experiment, ExperimentGeneration targe
       return make_error(ErrorCode::NOT_FOUND, ErrorStage::LIFECYCLE,
                         "no authoritative rollback point exists for the requested generation");
     }
+    if (record->rollback_points.size() >= impl.limits.max_decisions_per_experiment) {
+      return make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::LIMITS, "too many rollback points");
+    }
     const RollbackPoint chosen = *point;
     const ExperimentGeneration previous_generation = record->definition.generation;
     if (chosen.generation == previous_generation && record->state == ExperimentState::OPEN) {
@@ -619,7 +651,7 @@ Status Coordinator::rollback(ExperimentId experiment, ExperimentGeneration targe
     const std::uint64_t sequence = impl.next_sequence();
     // Every live attempt is abandoned and every non-terminal trial is
     // superseded: post-target work must not survive the rollback as authority.
-    impl.abandon_stale_live_work(*record, chosen.generation, sequence);
+    impl.abandon_stale_live_work(*record, sequence);
 
     record->definition.generation = chosen.generation;
     std::set<BranchId> restored;
@@ -644,6 +676,8 @@ Status Coordinator::rollback(ExperimentId experiment, ExperimentGeneration targe
       }
     }
 
+    Impl::retire_stale_artifacts(*record);
+
     RollbackPoint recorded;
     recorded.id = impl.alloc_rollback_id();
     recorded.experiment = experiment;
@@ -665,7 +699,7 @@ Status Coordinator::rollback(ExperimentId experiment, ExperimentGeneration targe
     if (!validated.ok()) {
       return validated;
     }
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       return persisted;
     }

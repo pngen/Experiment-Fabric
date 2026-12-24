@@ -5,6 +5,7 @@
 #define EXPERIMENT_FABRIC_TRANSPORT_HPP
 
 #include <atomic>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -68,6 +69,11 @@ class TcpConnection {
   [[nodiscard]] Result<std::vector<std::uint8_t>> receive_exact(std::size_t count);
 
   void close();
+
+  /// Ends the connection for a thread that is blocked on it, without releasing
+  /// the socket. Safe to call from another thread while the owner still exists.
+  void interrupt();
+
   [[nodiscard]] bool is_open() const noexcept { return socket_ != kInvalidSocket; }
   [[nodiscard]] const std::string& peer() const noexcept { return peer_; }
 
@@ -79,7 +85,7 @@ class TcpConnection {
 
   static constexpr std::uintptr_t kInvalidSocket = static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0));
 
-  std::uintptr_t socket_ = kInvalidSocket;
+  std::atomic<std::uintptr_t> socket_ = kInvalidSocket;
   std::string peer_;
 };
 
@@ -107,7 +113,7 @@ class TcpListener {
 
   static constexpr std::uintptr_t kInvalidSocket = static_cast<std::uintptr_t>(~static_cast<std::uintptr_t>(0));
 
-  std::uintptr_t socket_ = kInvalidSocket;
+  std::atomic<std::uintptr_t> socket_ = kInvalidSocket;
   std::uint16_t port_ = 0;
   std::string address_;
 };

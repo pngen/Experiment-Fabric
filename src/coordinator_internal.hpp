@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 #include <utility>
@@ -48,6 +49,13 @@ struct EnvelopeCheck {
   /// committed completion, so a re-delivered commit can be recognised.
   bool committed_duplicate = false;
 };
+
+/// True for a value the enumeration defines. The encodings refuse any other, so
+/// recording one would make the durable state unreadable.
+template <typename Enum>
+[[nodiscard]] bool is_defined(Enum value) noexcept {
+  return to_string(value) != "UNKNOWN";
+}
 
 /// Owns the coordinator's server-side thread pool. Defined in
 /// coordinator_server.cpp so that the coordinator core does not depend on the
@@ -120,6 +128,37 @@ struct Coordinator::Impl {
   Status persist_locked();
   Status persist_locked(bool required);
 
+  /// One mutation. Created right after the state lock is taken and before
+  /// anything changes; commit() makes the change durable. A change that could
+  /// not be made durable is taken back, so memory never runs ahead of the state
+  /// a restart would find. After a failed commit() every pointer into the state
+  /// is invalid.
+  class Mutation {
+   public:
+    explicit Mutation(Impl& impl);
+    Mutation(const Mutation&) = delete;
+    Mutation& operator=(const Mutation&) = delete;
+    [[nodiscard]] Status commit();
+
+   private:
+    Impl& impl_;
+    std::optional<CoordinatorState> state_;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, LiveWorker> live_workers_;
+  };
+
+  /// Ends the current attempt of a trial as failed or lost. The retry policy and
+  /// budget decide whether the trial becomes claimable again, continues under a
+  /// new logical identity, or fails for good.
+  void end_attempt(ExperimentRecord& record, TrialRecord& trial, bool retryable, FailureKind kind,
+                   const std::string& detail, std::uint64_t sequence);
+
+  /// Abandons every unfinished attempt of one worker incarnation.
+  void abandon_incarnation(WorkerId worker, WorkerBootId boot, FailureKind kind, const std::string& detail,
+                           const std::string& log_line, std::uint64_t sequence);
+
+  /// Checks an artifact reference before anything is recorded for it.
+  [[nodiscard]] Status check_artifact(const ArtifactRecord& artifact) const;
+
   /// Computes current authoritative evidence for every branch of an experiment.
   std::vector<BranchEvidence> compute_evidence(const ExperimentRecord& record) const;
 
@@ -137,7 +176,10 @@ struct Coordinator::Impl {
   /// Counts committed, current authoritative trials of a branch.
   std::vector<const TrialRecord*> authoritative_trials(const ExperimentRecord& record, BranchId branch) const;
 
-  void abandon_stale_live_work(ExperimentRecord& record, ExperimentGeneration generation, std::uint64_t sequence);
+  void abandon_stale_live_work(ExperimentRecord& record, std::uint64_t sequence);
+
+  /// Clears the currency of artifacts whose producing generation is superseded.
+  static void retire_stale_artifacts(ExperimentRecord& record);
   void notify_event(const std::string& event) const;
   void notify_decision(const Decision& decision) const;
 };

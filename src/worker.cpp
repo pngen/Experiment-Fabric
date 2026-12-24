@@ -150,6 +150,13 @@ Status Worker::run_once(const TaskFunction& task) {
     context.parameters = assignment.parameters;
 
     TrialOutcome outcome = task(assignment, context);
+    if (outcome.succeeded && outcome.artifacts.size() > assignment.artifact_ids.size()) {
+      // Committing would silently drop the references without an identity.
+      outcome.succeeded = false;
+      outcome.failure_kind = FailureKind::LIMIT_EXCEEDED;
+      outcome.failure_detail = "the task produced more artifacts than identities were reserved";
+      outcome.retryable = false;
+    }
     if (!outcome.succeeded) {
       FailTrialRequest failure;
       failure.epoch = impl.epoch;
@@ -234,9 +241,6 @@ Status Worker::run_once(const TaskFunction& task) {
     commit.result_payload = outcome.result_payload;
     std::size_t artifact_index = 0;
     for (const NamedArtifact& named : outcome.artifacts) {
-      if (artifact_index >= assignment.artifact_ids.size()) {
-        break;
-      }
       ArtifactRecord artifact;
       artifact.id = assignment.artifact_ids[artifact_index++];
       artifact.experiment = assignment.envelope.experiment;

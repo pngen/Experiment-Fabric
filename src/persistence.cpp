@@ -14,6 +14,19 @@
 #include "experiment_fabric/protocol.hpp"
 #include "experiment_fabric/version.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace experiment_fabric {
 namespace persistence {
 namespace {
@@ -69,6 +82,29 @@ void append_record(std::vector<std::uint8_t>& body, RecordType type, const std::
   store_u32(body, offset + 4, static_cast<std::uint32_t>(payload.size()));
   store_u32(body, offset + 8, crc32(payload));
   body.insert(body.end(), payload.begin(), payload.end());
+}
+
+/// Forces a closed file to the storage device. A replaced image is only durable
+/// when its content reached the device before the replacement did.
+bool flush_to_device(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const bool flushed = ::FlushFileBuffers(file) != 0;
+  ::CloseHandle(file);
+  return flushed;
+#else
+  const int file = ::open(path.c_str(), O_RDONLY);
+  if (file < 0) {
+    return false;
+  }
+  const bool flushed = ::fsync(file) == 0;
+  ::close(file);
+  return flushed;
+#endif
 }
 
 /// Maps a codec failure into the persistence error space while preserving
@@ -247,10 +283,8 @@ Result<CoordinatorState> deserialize(std::span<const std::uint8_t> bytes, const 
         if (!incarnation.ok()) {
           return map_codec_status(incarnation.status());
         }
-        if (state.workers.size() >= limits.max_registered_workers) {
-          return make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::LIMITS,
-                            "state holds more worker incarnations than the configured bound");
-        }
+        // The configured worker bound counts live incarnations. Past ones are
+        // history, kept so that their boot identities stay refused.
         state.workers.push_back(incarnation.value());
         break;
       }
@@ -298,6 +332,10 @@ Status save(const std::filesystem::path& path, const CoordinatorState& state, co
   if (!image.ok()) {
     return image.status();
   }
+  if (image.value().size() > limits.max_state_file_bytes) {
+    // load() would refuse this image, so it must not replace a readable one.
+    return make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::LIMITS, "state image exceeds the configured bound");
+  }
   std::error_code error;
   const std::filesystem::path parent = path.parent_path();
   if (!parent.empty()) {
@@ -332,18 +370,31 @@ Status save(const std::filesystem::path& path, const CoordinatorState& state, co
     }
   }
 
+  if (!flush_to_device(temporary)) {
+    std::filesystem::remove(temporary, error);
+    return io_failure("failed while flushing the temporary state image to the device");
+  }
+
   std::filesystem::rename(temporary, path, error);
   if (error) {
     std::error_code cleanup_error;
     std::filesystem::remove(temporary, cleanup_error);
     return io_failure("atomic replacement of the state image failed");
   }
+#if !defined(_WIN32)
+  if (!flush_to_device(parent.empty() ? std::filesystem::path(".") : parent)) {
+    return io_failure("failed while flushing the state directory to the device");
+  }
+#endif
   return Status::success();
 }
 
 Result<CoordinatorState> load(const std::filesystem::path& path, const Limits& limits) {
   std::error_code error;
   if (!std::filesystem::exists(path, error)) {
+    if (error) {
+      return io_failure("cannot determine whether a state image exists");
+    }
     return make_error(ErrorCode::NOT_FOUND, ErrorStage::PERSISTENCE, "no persisted state image exists");
   }
   const std::uintmax_t size = std::filesystem::file_size(path, error);

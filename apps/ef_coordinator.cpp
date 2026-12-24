@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "arguments.hpp"
 #include "experiment_fabric/coordinator.hpp"
 #include "experiment_fabric/version.hpp"
 #include "scenarios.hpp"
@@ -75,16 +76,27 @@ int main(int argc, char** argv) {
         port_file = value;
       } else if (argument == "--port") {
         if (!take_value(argc, argv, index, value)) return 2;
-        port = static_cast<std::uint16_t>(std::stoul(value));
+        if (!ef_tools::parse_number(argument, value, port)) return 2;
       } else if (argument == "--epoch-seed") {
         if (!take_value(argc, argv, index, value)) return 2;
-        epoch_seed = std::stoull(value);
+        if (!ef_tools::parse_number(argument, value, epoch_seed)) return 2;
       } else if (argument == "--trials") {
         if (!take_value(argc, argv, index, value)) return 2;
-        create_trials = std::stoul(value) != 0;
+        std::uint32_t planned = 0;
+        if (!ef_tools::parse_number(argument, value, planned)) return 2;
+        create_trials = planned != 0;
       } else {
         std::cerr << "unknown argument: " << argument << "\n";
         print_usage();
+        return 2;
+      }
+    }
+
+    experiment_fabric::ExperimentSpec spec;
+    if (!scenario.empty()) {
+      std::string error;
+      if (!experiment_fabric::scenarios::build_scenario(scenario, spec, error)) {
+        std::cerr << error << "\n";
         return 2;
       }
     }
@@ -104,14 +116,16 @@ int main(int argc, char** argv) {
       return 3;
     }
 
+    // The control plane claims its address first: a coordinator that cannot
+    // serve must not add an experiment to the durable state on every try.
+    const experiment_fabric::Status started = coordinator.value()->start_server();
+    if (!started.ok()) {
+      std::cerr << "control plane failed to start: " << started.to_string() << "\n";
+      return 3;
+    }
+
     experiment_fabric::ExperimentId experiment;
     if (!scenario.empty()) {
-      experiment_fabric::ExperimentSpec spec;
-      std::string error;
-      if (!experiment_fabric::scenarios::build_scenario(scenario, spec, error)) {
-        std::cerr << error << "\n";
-        return 2;
-      }
       auto created = coordinator.value()->create_experiment(spec);
       if (!created.ok()) {
         std::cerr << "experiment creation failed: " << created.status().to_string() << "\n";
@@ -128,17 +142,15 @@ int main(int argc, char** argv) {
       }
     }
 
-    const experiment_fabric::Status started = coordinator.value()->start_server();
-    if (!started.ok()) {
-      std::cerr << "control plane failed to start: " << started.to_string() << "\n";
-      return 3;
-    }
-
     if (!port_file.empty()) {
       std::ofstream stream(port_file, std::ios::trunc);
       stream << coordinator.value()->port() << "\n";
       stream.flush();
       stream.close();
+      if (stream.fail()) {
+        std::cerr << "cannot write the port file " << port_file << "\n";
+        return 3;
+      }
     }
     std::cout << "coordinator-ready epoch=" << coordinator.value()->epoch().to_string()
               << " port=" << coordinator.value()->port()
@@ -147,7 +159,11 @@ int main(int argc, char** argv) {
 
     // A supervisor blocks on a real rendezvous; the runtime never polls.
     coordinator.value()->wait_for_shutdown_request();
-    (void)coordinator.value()->stop_server();
+    const experiment_fabric::Status stopped = coordinator.value()->stop_server();
+    if (!stopped.ok()) {
+      std::cerr << "coordinator stopped without saving its state: " << stopped.to_string() << "\n";
+      return 3;
+    }
     std::cout << "coordinator-stopped\n";
     return 0;
   } catch (const std::exception& exception) {

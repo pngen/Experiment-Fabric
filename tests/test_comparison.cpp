@@ -250,9 +250,9 @@ EF_TEST(comparison, maximum_regression_tolerance_admits_a_bounded_tradeoff) {
   ef::ExperimentSpec strict = spec;
   strict.rules[1].threshold = 5.0;
   auto second = ef::Coordinator::create([] {
-    ef::Coordinator::Config config;
-    config.limits = ef::Limits::defaults();
-    return config;
+    ef::Coordinator::Config second_config;
+    second_config.limits = ef::Limits::defaults();
+    return second_config;
   }());
   EF_REQUIRE(second.ok());
   const auto second_experiment = second.value()->create_experiment(strict);

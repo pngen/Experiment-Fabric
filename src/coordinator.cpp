@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -31,6 +33,53 @@ Status limits_error(std::string reason) {
 
 Status lifecycle_error(ErrorCode code, std::string reason) {
   return make_error(code, ErrorStage::LIFECYCLE, std::move(reason));
+}
+
+/// Bounds of the durable encoding that no configurable limit covers.
+constexpr std::size_t kMaxFingerprintLength = 512;
+constexpr std::size_t kMaxParameterKeyLength = 128;
+constexpr std::size_t kMaxParameterValueLength = 4096;
+constexpr std::size_t kMaxCategories = 256;
+constexpr std::size_t kMaxCategoryLength = 128;
+
+Status validate_parameters(const std::vector<ParameterAssignment>& parameters, const Limits& limits) {
+  if (parameters.size() > limits.max_parameters_per_branch) {
+    return limits_error("more parameters than the configured bound");
+  }
+  for (const ParameterAssignment& parameter : parameters) {
+    if (parameter.key.size() > kMaxParameterKeyLength || parameter.value.size() > kMaxParameterValueLength ||
+        !is_defined(parameter.kind)) {
+      return definition_error("a parameter key or value is too long, or its kind is undefined");
+    }
+  }
+  return Status::success();
+}
+
+Status validate_branch_texts(const BranchSpec& branch, const Limits& limits) {
+  if (branch.environment_fingerprint.size() > kMaxFingerprintLength) {
+    return definition_error("branch environment fingerprint is too long");
+  }
+  if (!is_defined(branch.role)) {
+    return definition_error("branch role is undefined");
+  }
+  return validate_parameters(branch.parameters, limits);
+}
+
+/// Limits above what the durable and wire encodings hold would admit values that
+/// cannot be stored unchanged.
+void clamp_to_encoding(Limits& limits) {
+  const auto clamp = [](std::uint32_t& value, std::uint32_t bound) { value = std::min(value, bound); };
+  clamp(limits.max_name_length, 128);
+  clamp(limits.max_unit_length, 32);
+  clamp(limits.max_statement_length, 4096);
+  clamp(limits.max_payload_text_length, 4096);
+  clamp(limits.max_locator_length, 1024);
+  clamp(limits.max_provenance_length, 1024);
+  clamp(limits.max_branches_per_experiment, 256);
+  clamp(limits.max_metrics_per_experiment, 128);
+  clamp(limits.max_comparison_rules, 256);
+  clamp(limits.max_parameters_per_branch, 4096);
+  clamp(limits.max_artifacts_per_attempt, 256);
 }
 
 Status validate_spec(const ExperimentSpec& spec, const Limits& limits) {
@@ -74,6 +123,23 @@ Status validate_spec(const ExperimentSpec& spec, const Limits& limits) {
         metric.aggregation == AggregationRule::MAJORITY) {
       return definition_error("numeric metric cannot use MAJORITY aggregation");
     }
+    if (!is_defined(metric.kind) || !is_defined(metric.direction) || !is_defined(metric.aggregation)) {
+      return definition_error("metric kind, direction, or aggregation is undefined");
+    }
+    for (const std::optional<double>& bound :
+         {metric.lower_bound, metric.upper_bound, metric.target_low, metric.target_high}) {
+      if (bound.has_value() && std::isnan(*bound)) {
+        return definition_error("a metric bound is not a number and would never be enforced");
+      }
+    }
+    if (metric.categories.size() > kMaxCategories) {
+      return limits_error("metric declares too many categories");
+    }
+    for (const std::string& category : metric.categories) {
+      if (category.size() > kMaxCategoryLength) {
+        return definition_error("metric category is too long");
+      }
+    }
     if (metric.lower_bound.has_value() && metric.upper_bound.has_value() &&
         *metric.lower_bound > *metric.upper_bound) {
       return definition_error("metric validity bounds are inverted");
@@ -116,16 +182,38 @@ Status validate_spec(const ExperimentSpec& spec, const Limits& limits) {
     if (canonical::has_duplicate_parameter_key(branch.parameters)) {
       return definition_error("duplicate branch parameter key");
     }
+    const Status texts = validate_branch_texts(branch, limits);
+    if (!texts.ok()) {
+      return texts;
+    }
   }
   if (spec.require_baseline && baseline_count == 0) {
     return definition_error("policy requires a baseline branch but none is designated");
+  }
+  if (baseline_count > 1) {
+    return definition_error("an experiment generation may designate only one baseline branch");
   }
   if (spec.rules.size() > limits.max_comparison_rules) {
     return limits_error("too many comparison rules");
   }
   for (const ComparisonRuleSpec& rule : spec.rules) {
-    if (metric_names.find(rule.metric) == metric_names.end()) {
+    const auto metric = std::find_if(spec.metrics.begin(), spec.metrics.end(),
+                                     [&rule](const MetricSpec& candidate) { return candidate.name == rule.metric; });
+    if (metric == spec.metrics.end()) {
       return definition_error("comparison rule references an unknown metric name");
+    }
+    if (!is_defined(rule.op) || !std::isfinite(rule.threshold) || std::isnan(rule.target_low) ||
+        std::isnan(rule.target_high)) {
+      return definition_error("comparison rule operator is undefined or its threshold is not a finite number");
+    }
+    if (metric->kind == MetricKind::CATEGORICAL && rule.op != ComparisonOp::REPORT_ONLY) {
+      return definition_error("a categorical metric has no numeric value a comparison rule could decide on");
+    }
+    if (metric->direction == MetricDirection::TARGET && !metric->target_low.has_value() &&
+        !metric->target_high.has_value() &&
+        (rule.op == ComparisonOp::MIN_IMPROVEMENT || rule.op == ComparisonOp::MAX_REGRESSION_TOLERANCE ||
+         rule.op == ComparisonOp::MAJORITY_WINS)) {
+      return definition_error("a TARGET metric needs a target range before an improvement can be judged");
     }
     if (rule.op == ComparisonOp::TARGET_RANGE && rule.target_low > rule.target_high) {
       return definition_error("comparison target range is inverted");
@@ -136,6 +224,18 @@ Status validate_spec(const ExperimentSpec& spec, const Limits& limits) {
   }
   if (canonical::has_duplicate_parameter_key(spec.parameters)) {
     return definition_error("duplicate experiment parameter key");
+  }
+  const Status parameters = validate_parameters(spec.parameters, limits);
+  if (!parameters.ok()) {
+    return parameters;
+  }
+  if (!is_defined(spec.seed_policy) || !is_defined(spec.retry_policy) || !is_defined(spec.partial_failure_policy) ||
+      !is_defined(spec.late_evidence_policy) ||
+      (spec.expected_direction.has_value() && !is_defined(*spec.expected_direction))) {
+    return definition_error("an experiment policy value is undefined");
+  }
+  if (!std::isfinite(spec.accept_score_threshold)) {
+    return definition_error("the score threshold is not a finite number");
   }
   if (spec.majority_wins_min_basis_points > 10000) {
     return definition_error("majority-wins basis points out of range");
@@ -253,11 +353,6 @@ Status Coordinator::Impl::persist_locked(bool required) {
   if (!required && !config.persist_on_mutation) {
     return Status::success();
   }
-  auto image = persistence::serialize(state, limits);
-  if (!image.ok()) {
-    persistence_degraded = true;
-    return image.status();
-  }
   const Status written = persistence::save(config.state_path, state, limits);
   if (!written.ok()) {
     persistence_degraded = true;
@@ -265,6 +360,108 @@ Status Coordinator::Impl::persist_locked(bool required) {
   }
   persistence_degraded = false;
   return Status::success();
+}
+
+Coordinator::Impl::Mutation::Mutation(Impl& impl) : impl_(impl) {
+  if (!impl.config.state_path.empty() && impl.config.persist_on_mutation) {
+    state_ = impl.state;
+    live_workers_ = impl.live_workers;
+  }
+}
+
+Status Coordinator::Impl::Mutation::commit() {
+  Status persisted = impl_.persist_locked(false);
+  if (persisted.failed() && state_.has_value()) {
+    impl_.state = std::move(*state_);
+    impl_.live_workers = std::move(live_workers_);
+    impl_.rebuild_indexes();
+  }
+  return persisted;
+}
+
+void Coordinator::Impl::end_attempt(ExperimentRecord& record, TrialRecord& trial, bool retryable, FailureKind kind,
+                                    const std::string& detail, std::uint64_t sequence) {
+  const ExperimentDefinition& definition = record.definition;
+  const std::size_t trial_bound =
+      definition.branches.size() * static_cast<std::size_t>(limits.max_trials_per_branch);
+  const bool new_identity = definition.retry_policy == RetryPolicy::NEW_TRIAL_IDENTITY;
+  const bool retry = retryable && definition.retry_policy != RetryPolicy::NO_RETRY &&
+                     trial.attempt_count < definition.max_attempts_per_trial &&
+                     (!new_identity || record.trials.size() < trial_bound);
+  trial.failure_kind = kind;
+  trial.failure_detail = detail;
+  trial.updated_sequence = sequence;
+  if (retry && !new_identity) {
+    trial.state = TrialState::READY;
+    trial.authoritative_attempt = TrialAttemptId{};
+    trial.next_attempt_number = TrialAttemptNumber::from_value(trial.attempt_count + 1);
+    return;
+  }
+  trial.state = TrialState::FAILED;
+  if (retry) {
+    // The retry is a trial of its own. It inherits the spent budget, so a chain
+    // of retries ends where retries of one identity would.
+    TrialRecord next = trial;
+    next.id = alloc_trial_id();
+    next.state = TrialState::READY;
+    next.authoritative_attempt = TrialAttemptId{};
+    next.next_attempt_number = TrialAttemptNumber::from_value(trial.attempt_count + 1);
+    next.artifacts.clear();
+    next.created_sequence = sequence;
+    if (definition.seed_policy == SeedPolicy::DERIVED_PER_TRIAL) {
+      next.seed = derive_trial_seed(definition.experiment_seed.value_or(0), next.id.value());
+    }
+    // No further attempt follows under the old identity: its planned slot has
+    // passed to the new one.
+    trial.next_attempt_number = TrialAttemptNumber{};
+    log(record, "trial-retried trial=" + trial.id.to_string() + " as=" + next.id.to_string());
+    record.trials.emplace(next.id, std::move(next));
+    return;
+  }
+  if (definition.partial_failure_policy == PartialFailurePolicy::INVALIDATE_BRANCH) {
+    // Only a failure that no retry can repair makes the branch undecidable.
+    BranchDefinition* branch = find_branch(record, trial.branch);
+    if (branch != nullptr && is_valid_transition(branch->state, BranchState::INVALID)) {
+      branch->state = BranchState::INVALID;
+      log(record, "branch-invalidated branch=" + trial.branch.to_string() + " reason=" + detail);
+    }
+  }
+}
+
+void Coordinator::Impl::abandon_incarnation(WorkerId worker, WorkerBootId boot, FailureKind kind,
+                                            const std::string& detail, const std::string& log_line,
+                                            std::uint64_t sequence) {
+  for (WorkerIncarnation& incarnation : state.workers) {
+    if (incarnation.worker == worker && incarnation.boot == boot && !incarnation.revoked) {
+      incarnation.revoked = true;
+      incarnation.revocation_kind = kind;
+      incarnation.revoked_sequence = sequence;
+    }
+  }
+  for (auto& experiment_entry : state.experiments) {
+    ExperimentRecord& record = experiment_entry.second;
+    bool touched = false;
+    for (auto& attempt_entry : record.attempts) {
+      AttemptRecord& attempt = attempt_entry.second;
+      if (attempt.worker != worker || attempt.boot != boot || is_attempt_terminal(attempt.state)) {
+        continue;
+      }
+      attempt.state = AttemptState::ABANDONED;
+      attempt.failure_kind = kind;
+      attempt.failure_detail = detail;
+      attempt.updated_sequence = sequence;
+      touched = true;
+      const auto trial_iterator = record.trials.find(attempt.trial);
+      if (trial_iterator == record.trials.end() || is_terminal(trial_iterator->second.state) ||
+          trial_iterator->second.authoritative_attempt != attempt.id) {
+        continue;
+      }
+      end_attempt(record, trial_iterator->second, true, kind, detail, sequence);
+    }
+    if (touched) {
+      log(record, log_line);
+    }
+  }
 }
 
 void Coordinator::Impl::notify_event(const std::string& event) const {
@@ -284,6 +481,7 @@ void Coordinator::Impl::notify_decision(const Decision& decision) const {
 // ---------------------------------------------------------------------------
 
 Coordinator::Coordinator(Config config) : impl_(std::make_unique<Impl>(std::move(config), Limits{})) {
+  clamp_to_encoding(impl_->config.limits);
   impl_->limits = impl_->config.limits;
 }
 
@@ -305,7 +503,13 @@ Result<std::unique_ptr<Coordinator>> Coordinator::create(Config config) {
       return discarded.status();
     }
     std::error_code error;
-    if (std::filesystem::exists(impl.config.state_path, error)) {
+    const bool present = std::filesystem::exists(impl.config.state_path, error);
+    if (error) {
+      // A state that cannot be examined is not a missing one.
+      return make_error(ErrorCode::PERSISTENCE_FAILURE, ErrorStage::RECOVERY,
+                        "cannot determine whether a durable state exists");
+    }
+    if (present) {
       auto loaded = persistence::load(impl.config.state_path, impl.limits);
       if (!loaded.ok()) {
         return loaded.status();
@@ -322,7 +526,8 @@ Result<std::unique_ptr<Coordinator>> Coordinator::create(Config config) {
     next_epoch = impl.config.epoch_seed;
   }
   if (next_epoch == 0) {
-    next_epoch = 1;
+    return make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::RECOVERY,
+                      "the coordinator epoch space is exhausted; an epoch is never issued twice");
   }
   impl.epoch = CoordinatorEpoch::from_value(next_epoch);
   impl.state.last_epoch = next_epoch;
@@ -332,6 +537,12 @@ Result<std::unique_ptr<Coordinator>> Coordinator::create(Config config) {
   const Status recovered = coordinator->reconcile_recovered_state();
   if (!recovered.ok()) {
     return recovered;
+  }
+  // The epoch is durable before anybody can hold it, also when nothing had to be
+  // recovered: the next start must not issue it again.
+  const Status saved = coordinator->save();
+  if (!saved.ok()) {
+    return saved;
   }
   return coordinator;
 }
@@ -373,7 +584,8 @@ Status Coordinator::reconcile_recovered_state() {
       }
       for (auto& trial_entry : record.trials) {
         TrialRecord& trial = trial_entry.second;
-        if (is_terminal(trial.state)) {
+        if (is_terminal(trial.state) || trial.state == TrialState::CREATED || trial.state == TrialState::READY) {
+          // A trial nobody was executing holds no process authority to recover.
           continue;
         }
         impl.log(record, std::string("recovery:trial ") + trial.id.to_string() +
@@ -405,23 +617,21 @@ Status Coordinator::reconcile_recovered_state() {
           continue;
         }
         const BranchDefinition* branch = impl.find_branch(record, trial.branch);
-        const bool attempts_remain = trial.attempt_count < record.definition.max_attempts_per_trial;
         const bool branch_eligible = branch != nullptr && is_branch_eligible(branch->state) &&
                                      branch->generation == trial.branch_generation;
-        if (attempts_remain && branch_eligible && is_experiment_mutable(record.state) &&
-            trial.generation == record.definition.generation) {
-          trial.state = TrialState::READY;
-          trial.authoritative_attempt = TrialAttemptId{};
-          trial.next_attempt_number = TrialAttemptNumber::from_value(trial.attempt_count + 1);
-          trial.failure_kind = FailureKind::PRODUCER_LOSS;
-          trial.failure_detail = "recovered: fresh attempt required before the trial can complete";
-          impl.log(record, "recovery:trial " + trial.id.to_string() + " resolved to READY");
+        const bool current = branch_eligible && is_experiment_mutable(record.state) &&
+                             trial.generation == record.definition.generation;
+        if (current) {
+          impl.end_attempt(record, trial, true, FailureKind::PRODUCER_LOSS,
+                           "recovered: the previous process incarnation held no durable completion",
+                           impl.next_sequence());
         } else {
           trial.state = TrialState::FAILED;
           trial.failure_kind = FailureKind::PRODUCER_LOSS;
-          trial.failure_detail = "recovered: no authoritative completion and no retry budget remains";
-          impl.log(record, "recovery:trial " + trial.id.to_string() + " resolved to FAILED");
+          trial.failure_detail = "recovered: the trial no longer belongs to the current authority";
         }
+        impl.log(record, "recovery:trial " + trial.id.to_string() + " resolved to " +
+                             std::string(to_string(trial.state)));
         // Every attempt that survived the crash is resolved to a terminal
         // conservative state, so no recovered dynamic authority stays live.
         for (auto& attempt_entry : record.attempts) {
@@ -459,6 +669,7 @@ Result<ExperimentId> Coordinator::create_experiment(const ExperimentSpec& spec) 
   ExperimentId experiment;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     if (!impl.admitting_work) {
       return make_error(ErrorCode::SHUTTING_DOWN, ErrorStage::SHUTDOWN, "coordinator is shutting down");
     }
@@ -590,6 +801,9 @@ Result<ExperimentId> Coordinator::create_experiment(const ExperimentSpec& spec) 
           merged.push_back(assignment);
         }
         branch.parameters = canonical::normalize_parameters(merged);
+        if (branch.parameters.size() > impl.limits.max_parameters_per_branch) {
+          return limits_error("inherited and declared parameters exceed the configured bound");
+        }
         if (!branch.input_set_present && parent_spec->input_set.has_value()) {
           branch.input_set = InputSetId::from_value(fnv1a64(*parent_spec->input_set));
           branch.input_set_present = true;
@@ -620,9 +834,8 @@ Result<ExperimentId> Coordinator::create_experiment(const ExperimentSpec& spec) 
       impl.state.experiments.erase(experiment);
       return validated;
     }
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
-      impl.state.experiments.erase(experiment);
       return persisted;
     }
   }
@@ -630,9 +843,15 @@ Result<ExperimentId> Coordinator::create_experiment(const ExperimentSpec& spec) 
   return experiment;
 }
 
-void Coordinator::Impl::abandon_stale_live_work(ExperimentRecord& record, ExperimentGeneration generation,
-                                                std::uint64_t sequence) {
-  (void)generation;
+void Coordinator::Impl::retire_stale_artifacts(ExperimentRecord& record) {
+  for (ArtifactRecord& artifact : record.artifacts) {
+    const auto trial = record.trials.find(artifact.trial);
+    artifact.current = artifact.current && artifact.generation == record.definition.generation &&
+                       trial != record.trials.end() && trial->second.state != TrialState::SUPERSEDED;
+  }
+}
+
+void Coordinator::Impl::abandon_stale_live_work(ExperimentRecord& record, std::uint64_t sequence) {
   for (auto& attempt_entry : record.attempts) {
     AttemptRecord& attempt = attempt_entry.second;
     if (is_attempt_terminal(attempt.state)) {
@@ -661,6 +880,7 @@ Result<HypothesisRevision> Coordinator::revise_hypothesis(ExperimentId experimen
   HypothesisRevision revision;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* record = impl.find_experiment(experiment);
     if (record == nullptr) {
       return not_found("experiment does not exist");
@@ -670,6 +890,12 @@ Result<HypothesisRevision> Coordinator::revise_hypothesis(ExperimentId experimen
     }
     if (spec.statement.empty() || spec.statement.size() > impl.limits.max_statement_length) {
       return definition_error("hypothesis statement is empty or too long");
+    }
+    if (spec.provenance.size() > impl.limits.max_provenance_length) {
+      return definition_error("hypothesis provenance text is too long");
+    }
+    if (spec.expected_direction.has_value() && !is_defined(*spec.expected_direction)) {
+      return definition_error("hypothesis expected direction is undefined");
     }
     if (spec.expected_metric.valid() && impl.find_metric(*record, spec.expected_metric) == nullptr) {
       return definition_error("hypothesis references an unknown metric");
@@ -695,7 +921,7 @@ Result<HypothesisRevision> Coordinator::revise_hypothesis(ExperimentId experimen
     // revision is fenced out of current authority.
     record->definition.generation = ExperimentGeneration::from_value(record->definition.generation.value() + 1);
     record->revision_sequence = sequence;
-    impl.abandon_stale_live_work(*record, record->definition.generation, sequence);
+    impl.abandon_stale_live_work(*record, sequence);
     // Completed trials of the earlier revision keep their history and receive
     // the SUPERSEDED audit marker: they are no longer current evidence.
     for (auto& trial_entry : record->trials) {
@@ -708,10 +934,11 @@ Result<HypothesisRevision> Coordinator::revise_hypothesis(ExperimentId experimen
       trial.failure_detail = "superseded by hypothesis revision " + record->hypothesis.revision.to_string();
       trial.updated_sequence = sequence;
     }
+    Impl::retire_stale_artifacts(*record);
     impl.log(*record, "hypothesis-revised revision=" + record->hypothesis.revision.to_string() +
                           " generation=" + record->definition.generation.to_string());
     revision = record->hypothesis.revision;
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       return persisted;
     }
@@ -725,6 +952,7 @@ Result<BranchId> Coordinator::fork_branch(ExperimentId experiment, BranchId pare
   BranchId branch_id;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* record = impl.find_experiment(experiment);
     if (record == nullptr) {
       return not_found("experiment does not exist");
@@ -756,6 +984,10 @@ Result<BranchId> Coordinator::fork_branch(ExperimentId experiment, BranchId pare
     if (canonical::has_duplicate_parameter_key(spec.parameters)) {
       return definition_error("duplicate branch parameter key");
     }
+    const Status texts = validate_branch_texts(spec, impl.limits);
+    if (!texts.ok()) {
+      return texts;
+    }
     for (const BranchDefinition& existing : record->definition.branches) {
       if (existing.role == BranchRole::BASELINE && spec.role == BranchRole::BASELINE) {
         return definition_error("an experiment generation may designate only one baseline branch");
@@ -783,11 +1015,26 @@ Result<BranchId> Coordinator::fork_branch(ExperimentId experiment, BranchId pare
       branch.parameters.push_back(assignment);
     }
     branch.parameters = canonical::normalize_parameters(branch.parameters);
+    if (branch.parameters.size() > impl.limits.max_parameters_per_branch) {
+      return limits_error("inherited and declared parameters exceed the configured bound");
+    }
     branch.input_set = parent_branch->input_set;
     branch.input_set_present = parent_branch->input_set_present;
     branch.environment = parent_branch->environment;
     branch.environment_present = parent_branch->environment_present;
     branch.environment_fingerprint = parent_branch->environment_fingerprint;
+    // What the fork declares itself replaces what it would inherit.
+    if (spec.input_set.has_value()) {
+      branch.input_set = InputSetId::from_value(fnv1a64(*spec.input_set));
+      branch.input_set_present = true;
+    }
+    if (spec.environment.has_value()) {
+      branch.environment = EnvironmentId::from_value(fnv1a64(*spec.environment));
+      branch.environment_present = true;
+    }
+    if (!spec.environment_fingerprint.empty()) {
+      branch.environment_fingerprint = spec.environment_fingerprint;
+    }
     branch.seed = spec.seed.has_value() ? spec.seed : parent_branch->seed;
 
     record->definition.branches.push_back(branch);
@@ -799,9 +1046,8 @@ Result<BranchId> Coordinator::fork_branch(ExperimentId experiment, BranchId pare
       record->definition.branches.pop_back();
       return validated;
     }
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
-      record->definition.branches.pop_back();
       return persisted;
     }
   }
@@ -813,9 +1059,13 @@ Result<BranchId> Coordinator::retire_branch(ExperimentId experiment, BranchId br
   Impl& impl = *impl_;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* record = impl.find_experiment(experiment);
     if (record == nullptr) {
       return not_found("experiment does not exist");
+    }
+    if (!is_experiment_mutable(record->state)) {
+      return lifecycle_error(ErrorCode::INVALID_TRANSITION, "experiment does not accept branch retirement");
     }
     BranchDefinition* branch = impl.find_branch(*record, branch_id);
     if (branch == nullptr) {
@@ -851,7 +1101,7 @@ Result<BranchId> Coordinator::retire_branch(ExperimentId experiment, BranchId br
     }
     record->revision_sequence = sequence;
     impl.log(*record, "branch-retired branch=" + branch_id.to_string() + " reason=" + reason);
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
       return persisted;
     }
@@ -865,6 +1115,7 @@ Result<TrialId> Coordinator::create_trial(ExperimentId experiment, BranchId bran
   TrialId trial_id;
   {
     std::unique_lock<std::shared_mutex> lock(impl.mutex);
+    Impl::Mutation mutation(impl);
     ExperimentRecord* record = impl.find_experiment(experiment);
     if (record == nullptr) {
       return not_found("experiment does not exist");
@@ -882,9 +1133,18 @@ Result<TrialId> Coordinator::create_trial(ExperimentId experiment, BranchId bran
     if (payload.size() > impl.limits.max_payload_text_length) {
       return limits_error("trial payload exceeds the configured bound");
     }
+    // A planned slot is held by a trial of the current authority. Superseded
+    // trials, trials of another branch generation or hypothesis revision, and
+    // trials whose retry runs under a new identity have given theirs up, so a
+    // restored generation can be executed again.
     std::uint32_t existing = 0;
     for (const auto& entry : record->trials) {
-      if (entry.second.branch == branch && entry.second.generation == record->definition.generation) {
+      const TrialRecord& held = entry.second;
+      if (held.branch == branch && held.generation == record->definition.generation &&
+          held.branch_generation == branch_definition->generation &&
+          held.hypothesis_revision == record->definition.hypothesis_revision &&
+          held.state != TrialState::SUPERSEDED &&
+          (held.state != TrialState::FAILED || held.next_attempt_number.valid())) {
         ++existing;
       }
     }
@@ -940,9 +1200,8 @@ Result<TrialId> Coordinator::create_trial(ExperimentId experiment, BranchId bran
       record->trials.erase(trial_id);
       return validated;
     }
-    const Status persisted = impl.persist_locked();
+    const Status persisted = mutation.commit();
     if (!persisted.ok()) {
-      record->trials.erase(trial_id);
       return persisted;
     }
   }
@@ -1003,6 +1262,11 @@ std::vector<BranchEvidence> Coordinator::Impl::compute_evidence(const Experiment
       continue;
     }
     if (observation.attempt != trial_iterator->second.authoritative_attempt) {
+      continue;
+    }
+    if (trial_iterator->second.state == TrialState::COMPLETED &&
+        observation.sequence > trial_iterator->second.updated_sequence) {
+      // Retained as history after the trial was committed, never as evidence.
       continue;
     }
     ObservationSummary& summary = index[{observation.trial.value(), observation.metric.value()}];
@@ -1103,6 +1367,7 @@ std::vector<BranchEvidence> Coordinator::Impl::compute_evidence(const Experiment
             break;
           case MetricKind::BOOLEAN:
             values.push_back(observation.valid->value.boolean ? 1.0 : 0.0);
+            categories[observation.valid->value.boolean ? "true" : "false"] += 1;
             break;
           case MetricKind::CATEGORICAL:
             categories[observation.valid->value.category] += 1;
@@ -1125,7 +1390,14 @@ std::vector<BranchEvidence> Coordinator::Impl::compute_evidence(const Experiment
         if (best_count > 0) {
           aggregate.present = true;
           aggregate.category = best;
+          if (metric.kind == MetricKind::BOOLEAN) {
+            aggregate.value = best == "true" ? 1.0 : 0.0;
+          }
         }
+      } else if (std::any_of(values.begin(), values.end(), [](double value) { return std::isnan(value); })) {
+        // Not a number has no order: every aggregate over it is not a number.
+        aggregate.present = true;
+        aggregate.value = std::numeric_limits<double>::quiet_NaN();
       } else if (!values.empty() && metric.aggregation != AggregationRule::NONE) {
         aggregate.present = true;
         switch (metric.aggregation) {

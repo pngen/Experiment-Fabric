@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "arguments.hpp"
 #include "experiment_fabric/client.hpp"
 #include "experiment_fabric/inspect.hpp"
 #include "experiment_fabric/version.hpp"
@@ -64,21 +65,6 @@ int print_lines(const ef::Result<std::vector<std::string>>& lines) {
     std::cout << line << "\n";
   }
   return 0;
-}
-
-bool parse_pair(const std::string& text, ef::ExperimentId& experiment, ef::BranchId& branch) {
-  const std::size_t separator = text.find(':');
-  if (separator == std::string::npos) {
-    return false;
-  }
-  const auto parsed_experiment = ef::ExperimentId::parse(text.substr(0, separator));
-  const auto parsed_branch = ef::BranchId::parse(text.substr(separator + 1));
-  if (!parsed_experiment.has_value() || !parsed_branch.has_value()) {
-    return false;
-  }
-  experiment = *parsed_experiment;
-  branch = *parsed_branch;
-  return true;
 }
 
 int replay_frames(ef::Client& client, const std::string& path) {
@@ -187,7 +173,7 @@ int main(int argc, char** argv) {
         host = value;
       } else if (argument == "--port") {
         if (!take_value(argc, argv, index, value)) return 2;
-        port = static_cast<std::uint16_t>(std::stoul(value));
+        if (!ef_tools::parse_number(argument, value, port)) return 2;
       } else {
         break;
       }

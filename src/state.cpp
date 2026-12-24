@@ -281,7 +281,9 @@ Status validate_record(const ExperimentRecord& record, const Limits& limits, Exp
   }
 
   std::set<ObservationId> observation_ids;
-  std::map<TrialId, std::map<MetricId, std::uint32_t>> valid_per_trial_metric;
+  // Uniqueness is scoped to the producing attempt: what an abandoned attempt
+  // published stays as history next to the value of the attempt that followed.
+  std::map<TrialAttemptId, std::map<MetricId, std::uint32_t>> valid_per_attempt_metric;
   for (const Observation& observation : record.observations) {
     if (!observation.id.valid()) {
       return corrupt(context + ": null observation identity");
@@ -305,13 +307,13 @@ Status validate_record(const ExperimentRecord& record, const Limits& limits, Exp
       return corrupt(context + ": observation references an out-of-range experiment generation");
     }
     if (observation.validity == ObservationValidity::VALID) {
-      ++valid_per_trial_metric[observation.trial][observation.metric];
+      ++valid_per_attempt_metric[observation.attempt][observation.metric];
     }
   }
-  for (const auto& trial_entry : valid_per_trial_metric) {
-    for (const auto& metric_entry : trial_entry.second) {
+  for (const auto& attempt_entry : valid_per_attempt_metric) {
+    for (const auto& metric_entry : attempt_entry.second) {
       if (metric_entry.second > 1) {
-        return corrupt(context + ": duplicate valid observation for one metric on one trial");
+        return corrupt(context + ": duplicate valid observation for one metric on one attempt");
       }
     }
   }

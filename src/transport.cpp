@@ -3,6 +3,7 @@
 
 #include "experiment_fabric/transport.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -37,6 +38,10 @@ Status transport_error(ErrorCode code, std::string reason) {
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidNative = INVALID_SOCKET;
 
+using AddressLength = int;
+using TransferLength = int;
+constexpr int kSendFlags = 0;
+
 void close_native(NativeSocket socket) { ::closesocket(socket); }
 
 int last_error() { return ::WSAGetLastError(); }
@@ -46,6 +51,14 @@ bool would_block(int error) { return error == WSAEWOULDBLOCK || error == WSAEINT
 #else
 using NativeSocket = int;
 constexpr NativeSocket kInvalidNative = -1;
+
+using AddressLength = socklen_t;
+using TransferLength = std::size_t;
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 void close_native(NativeSocket socket) { ::close(socket); }
 
@@ -64,12 +77,6 @@ void initialise_sockets() {
   g_runtime_ok = ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
 #else
   g_runtime_ok = true;
-#endif
-}
-
-void shutdown_sockets() {
-#if defined(_WIN32)
-  ::WSACleanup();
 #endif
 }
 
@@ -122,7 +129,7 @@ Result<std::unique_ptr<TcpConnection>> TcpConnection::connect(const std::string&
     if (socket == kInvalidNative) {
       continue;
     }
-    if (::connect(socket, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) == 0) {
+    if (::connect(socket, candidate->ai_addr, static_cast<AddressLength>(candidate->ai_addrlen)) == 0) {
       break;
     }
     close_native(socket);
@@ -140,18 +147,31 @@ void TcpConnection::set_no_delay(bool enabled) {
     return;
   }
   const int value = enabled ? 1 : 0;
-  ::setsockopt(static_cast<NativeSocket>(socket_), IPPROTO_TCP, TCP_NODELAY,
+  ::setsockopt(static_cast<NativeSocket>(socket_.load()), IPPROTO_TCP, TCP_NODELAY,
                reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
 void TcpConnection::close() {
-  if (socket_ == kInvalidSocket) {
+  const std::uintptr_t owned = socket_.exchange(kInvalidSocket);
+  if (owned == kInvalidSocket) {
     return;
   }
-  const NativeSocket socket = static_cast<NativeSocket>(socket_);
-  socket_ = kInvalidSocket;
+  const NativeSocket socket = static_cast<NativeSocket>(owned);
   ::shutdown(socket, 2);
   close_native(socket);
+}
+
+void TcpConnection::interrupt() {
+  const std::uintptr_t current = socket_.load();
+  if (current == kInvalidSocket) {
+    return;
+  }
+  const NativeSocket socket = static_cast<NativeSocket>(current);
+  ::shutdown(socket, 2);
+#if defined(_WIN32)
+  // shutdown() does not end a call that is already blocked on the socket.
+  (void)::CancelIoEx(reinterpret_cast<HANDLE>(socket), nullptr);
+#endif
 }
 
 Status TcpConnection::send_all(std::span<const std::uint8_t> bytes) {
@@ -161,9 +181,10 @@ Status TcpConnection::send_all(std::span<const std::uint8_t> bytes) {
   std::size_t offset = 0;
   while (offset < bytes.size()) {
     const std::size_t remaining = bytes.size() - offset;
-    const int chunk = static_cast<int>(remaining > 0x7FFFFFFFu ? 0x7FFFFFFFu : remaining);
-    const int sent = ::send(static_cast<NativeSocket>(socket_),
-                            reinterpret_cast<const char*>(bytes.data() + offset), chunk, 0);
+    const int chunk = static_cast<int>(remaining > 0x40000000u ? 0x40000000u : remaining);
+    const auto sent = ::send(static_cast<NativeSocket>(socket_.load()),
+                             reinterpret_cast<const char*>(bytes.data() + offset),
+                             static_cast<TransferLength>(chunk), kSendFlags);
     if (sent <= 0) {
       const int error = last_error();
       if (would_block(error)) {
@@ -192,9 +213,10 @@ Result<std::vector<std::uint8_t>> TcpConnection::receive_exact(std::size_t count
   std::size_t offset = 0;
   while (offset < count) {
     const std::size_t remaining = count - offset;
-    const int chunk = static_cast<int>(remaining > 0x7FFFFFFFu ? 0x7FFFFFFFu : remaining);
-    const int received = ::recv(static_cast<NativeSocket>(socket_),
-                                reinterpret_cast<char*>(buffer.data() + offset), chunk, 0);
+    const int chunk = static_cast<int>(remaining > 0x40000000u ? 0x40000000u : remaining);
+    const auto received = ::recv(static_cast<NativeSocket>(socket_.load()),
+                                 reinterpret_cast<char*>(buffer.data() + offset),
+                                 static_cast<TransferLength>(chunk), 0);
     if (received == 0) {
       if (offset == 0) {
         return transport_error(ErrorCode::NOT_FOUND, "peer closed the connection");
@@ -264,9 +286,15 @@ Result<std::unique_ptr<TcpListener>> TcpListener::bind(const std::string& addres
     if (socket == kInvalidNative) {
       continue;
     }
-    const int reuse = 1;
-    ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-    if (::bind(socket, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) == 0 &&
+    const int enabled = 1;
+#if defined(_WIN32)
+    // SO_REUSEADDR would let a second coordinator share a port in use here.
+    const int option = SO_EXCLUSIVEADDRUSE;
+#else
+    const int option = SO_REUSEADDR;
+#endif
+    ::setsockopt(socket, SOL_SOCKET, option, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+    if (::bind(socket, candidate->ai_addr, static_cast<AddressLength>(candidate->ai_addrlen)) == 0 &&
         ::listen(socket, 64) == 0) {
       break;
     }
@@ -279,7 +307,7 @@ Result<std::unique_ptr<TcpListener>> TcpListener::bind(const std::string& addres
   }
 
   sockaddr_storage local{};
-  int local_length = static_cast<int>(sizeof(local));
+  AddressLength local_length = static_cast<AddressLength>(sizeof(local));
   std::uint16_t bound_port = port;
   if (::getsockname(socket, reinterpret_cast<sockaddr*>(&local), &local_length) == 0) {
     if (local.ss_family == AF_INET) {
@@ -300,9 +328,9 @@ Result<std::unique_ptr<TcpConnection>> TcpListener::accept_one() {
     return transport_error(ErrorCode::NOT_FOUND, "listener is closed");
   }
   sockaddr_storage peer{};
-  int peer_length = static_cast<int>(sizeof(peer));
+  AddressLength peer_length = static_cast<AddressLength>(sizeof(peer));
   const NativeSocket accepted =
-      ::accept(static_cast<NativeSocket>(socket_), reinterpret_cast<sockaddr*>(&peer), &peer_length);
+      ::accept(static_cast<NativeSocket>(socket_.load()), reinterpret_cast<sockaddr*>(&peer), &peer_length);
   if (accepted == kInvalidNative) {
     return transport_error(ErrorCode::NOT_FOUND, "listener was closed while waiting for a connection");
   }
@@ -317,11 +345,15 @@ Result<std::unique_ptr<TcpConnection>> TcpListener::accept_one() {
 }
 
 void TcpListener::close() {
-  if (socket_ == kInvalidSocket) {
+  const std::uintptr_t owned = socket_.exchange(kInvalidSocket);
+  if (owned == kInvalidSocket) {
     return;
   }
-  const NativeSocket socket = static_cast<NativeSocket>(socket_);
-  socket_ = kInvalidSocket;
+  const NativeSocket socket = static_cast<NativeSocket>(owned);
+#if !defined(_WIN32)
+  // close() does not end an accept() that is blocked in another thread.
+  ::shutdown(socket, SHUT_RDWR);
+#endif
   close_native(socket);
 }
 

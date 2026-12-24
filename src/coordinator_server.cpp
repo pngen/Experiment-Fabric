@@ -2,8 +2,10 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -76,8 +78,10 @@ class CoordinatorServerRuntime {
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      // Only interrupted here: the serving thread owns the socket and removes it
+      // from this list before it releases it.
       for (TcpConnection* connection : active_) {
-        connection->close();
+        connection->interrupt();
       }
       pending_.clear();
     }
@@ -99,7 +103,13 @@ class CoordinatorServerRuntime {
     while (!stopping_.load()) {
       auto connection = listener_->accept_one();
       if (!connection.ok()) {
-        return;
+        if (stopping_.load() || !listener_->is_open()) {
+          return;
+        }
+        // One failed accept, for example a peer that was gone again, must not
+        // end the control plane.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
       }
       connection.value()->set_no_delay(true);
       {
@@ -107,6 +117,10 @@ class CoordinatorServerRuntime {
         if (stopping_.load()) {
           connection.value()->close();
           return;
+        }
+        if (pending_.size() + active_.size() >= limits_.max_connections) {
+          connection.value()->close();
+          continue;
         }
         pending_.push_back(std::move(connection.value()));
       }
@@ -143,7 +157,19 @@ class CoordinatorServerRuntime {
         return;
       }
       Frame reply = dispatch(frame.value());
+      if (reply.payload.size() > limits_.max_frame_payload_bytes) {
+        // The caller learns why there is no answer instead of losing the session.
+        reply = make_error_frame(frame.value().correlation,
+                                 make_error(ErrorCode::RESOURCE_EXHAUSTED, ErrorStage::TRANSPORT,
+                                            "the request was carried out, but its reply exceeds the frame bound"),
+                                 limits_);
+      }
       const Status sent = connection.send_frame(reply, limits_);
+      if (frame.value().type == MessageType::SHUTDOWN && reply.type == MessageType::ACK) {
+        // Requested only after the acknowledgement is on its way: the stop that
+        // follows ends this connection.
+        coordinator_.request_shutdown();
+      }
       if (!sent.ok()) {
         return;
       }
@@ -175,6 +201,11 @@ Frame CoordinatorServerRuntime::dispatch(const Frame& request) {
   const auto acknowledge = [&reply, &request, this](const Status& status) {
     reply = make_ack_frame(request.correlation, status, limits_);
   };
+
+  if ((request.type == MessageType::HELLO || request.type == MessageType::SHUTDOWN) && !payload.empty()) {
+    fail(make_error(ErrorCode::PROTOCOL_ERROR, ErrorStage::TRANSPORT, "trailing payload bytes"));
+    return reply;
+  }
 
   switch (request.type) {
     case MessageType::HELLO: {
@@ -435,7 +466,6 @@ Frame CoordinatorServerRuntime::dispatch(const Frame& request) {
     }
     case MessageType::SHUTDOWN: {
       acknowledge(Status::success());
-      coordinator_.request_shutdown();
       return reply;
     }
     case MessageType::INVALID:
@@ -487,7 +517,7 @@ Status Coordinator::start_server() {
   if (impl.server_active.load()) {
     return make_error(ErrorCode::ALREADY_EXISTS, ErrorStage::TRANSPORT, "the control plane is already running");
   }
-  auto* runtime = new CoordinatorServerRuntime(*this, impl.limits);
+  auto runtime = std::make_unique<CoordinatorServerRuntime>(*this, impl.limits);
   const Status started =
       runtime->start(impl.config.listen_port, impl.config.bind_address, impl.config.max_connection_threads);
   if (!started.ok()) {
@@ -498,7 +528,7 @@ Status Coordinator::start_server() {
     impl.admitting_work = true;
     impl.server_active.store(true);
   }
-  impl.server = runtime;
+  impl.server = runtime.release();
   return Status::success();
 }
 
